@@ -193,12 +193,15 @@ pub fn finish(app: &App, profile: &str, scope: &str, who: Who, outcome: &Outcome
                     tell(app, task, &note);
                 }
             }
-            // A task another finisher took is its to queue.
-            if app.db.release_warmup(&task.id, note.as_deref())? && !running {
+            // Queued first, then released: a crash between the two leaves it
+            // held (and reaped), never neither. Queueing twice is harmless,
+            // and the drain leaves a task still held alone.
+            if !running {
                 if let Err(e) = app.db.queue_start(&task.id, now_secs()) {
                     eprintln!("plete: could not queue task {}'s start: {e:#}", task.slug);
                 }
             }
+            app.db.release_warmup(&task.id, note.as_deref())?;
         }
     }
 }
@@ -502,5 +505,22 @@ mod tests {
         assert!(!app.db.warming_up("late").unwrap());
         assert!(app.db.warming_up("joined").unwrap());
         assert_eq!(queued(&app), ["late"]);
+    }
+
+    #[test]
+    fn a_builds_own_finish_leaves_tasks_held_on_another_build_alone() {
+        let (_dir, app) = lab();
+        task(&app, "mine");
+        hold(&app, "mine", "r", 11, FAR);
+        task(&app, "theirs");
+        hold(&app, "theirs", "r", 22, FAR);
+        let who = Who {
+            pid: Some(11),
+            overdue_at: None,
+        };
+        finish(&app, "p", "r", who, &Outcome::Failed("x".into())).unwrap();
+        assert!(!app.db.warming_up("mine").unwrap());
+        assert!(app.db.warming_up("theirs").unwrap());
+        assert_eq!(queued(&app), ["mine"]);
     }
 }
