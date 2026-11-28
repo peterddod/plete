@@ -1062,7 +1062,7 @@ pub fn deliver(
                 return Ok(Delivered::StartQueued { live, max });
             }
             // Held since it was asked above.
-            Some(StartGate::Held(_)) => {
+            Some(StartGate::Held(_) | StartGate::Warming) => {
                 inbox.push_meta(&message, me, from, meta.clone())?;
                 agent.queue_held_start()?;
                 return Ok(Delivered::Paused);
@@ -1336,7 +1336,9 @@ impl Agent for TmuxAgent<'_> {
     }
 
     fn held(&self) -> Result<bool> {
-        Ok(run::hold(self.app, self.task)?.is_some())
+        // A task held for a warm-up build is held too: a message waits in its
+        // inbox for the start the build's end makes.
+        Ok(run::hold(self.app, self.task)?.is_some() || self.app.db.warming_up(&self.task.id)?)
     }
 
     fn admit(&self) -> Result<Option<StartGate>> {
