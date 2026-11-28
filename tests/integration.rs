@@ -18324,3 +18324,550 @@ fn migrate_home_prints_its_plan_and_needs_yes() {
         stderr_of(&output)
     );
 }
+
+// ---------------------------------------------------------------------------
+// plete warmup
+// ---------------------------------------------------------------------------
+
+/// A store with a repo `widget`, a profile `mapper` that opts into a warm-up,
+/// and a fake `claude` that prints what the test says: no real agent, no
+/// network, and Claude's own store is `/nonexistent`.
+#[cfg(unix)]
+struct WarmupLab {
+    lab: StoreLab,
+    scratch: TempDir,
+    program: String,
+}
+
+#[cfg(unix)]
+const WIDGET_SCOPE: &str = "github.com_acme_widget";
+
+#[cfg(unix)]
+impl WarmupLab {
+    fn new(refresh: &str) -> WarmupLab {
+        use std::os::unix::fs::PermissionsExt;
+        let lab = StoreLab::new();
+        lab.clone_repo("widget");
+        let scratch = TempDir::new().unwrap();
+        let dir = scratch.path();
+        let script = dir.join("claude");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in --version) echo '2.1.327 (Claude Code)'; exit 0;; esac\n\
+                 printf '%s\\n' \"$@\" > '{0}/args'\npwd > '{0}/cwd'\nwhile [ -e '{0}/hold' ]; do sleep 0.1; done\ncat '{0}/reply'\nexit \"$(cat '{0}/code')\"\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let this = WarmupLab {
+            program: script.to_string_lossy().to_string(),
+            lab,
+            scratch,
+        };
+        this.reply(
+            r##"{"type":"result","subtype":"success","is_error":false,"result":"# widget map\nsrc/main.rs starts it","num_turns":6}"##,
+            0,
+        );
+        let agents = this.lab.home().join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(
+            agents.join("mapper.md"),
+            format!(
+                "+++\n[warmup]\nprompt = \"Map this repo\"\nper = \"repo\"\n{refresh}\n+++\nYou map repos.\n"
+            ),
+        )
+        .unwrap();
+        this
+    }
+
+    fn reply(&self, text: &str, code: i32) {
+        std::fs::write(self.scratch.path().join("reply"), text).unwrap();
+        std::fs::write(self.scratch.path().join("code"), code.to_string()).unwrap();
+    }
+
+    fn plete(&self, args: &[&str]) -> std::process::Output {
+        self.plete_as(args, &[])
+    }
+
+    fn plete_as(&self, args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
+        let mut all = vec![("PLETE_AGENT", self.program.as_str())];
+        all.extend_from_slice(env);
+        self.lab.plete_at(args, &self.lab.home(), &all)
+    }
+
+    fn dir(&self) -> std::path::PathBuf {
+        self.lab.home().join("warmup/mapper").join(WIDGET_SCOPE)
+    }
+
+    fn actions(&self) -> String {
+        std::fs::read_to_string(self.lab.home().join("assistant/actions.log")).unwrap_or_default()
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn warmup_ls_is_empty_before_any_build() {
+    let lab = WarmupLab::new("");
+    let output = lab.plete(&["warmup", "ls"]);
+    succeeded(&output);
+    assert!(
+        stdout_of(&output).contains("no warm-ups"),
+        "{}",
+        stdout_of(&output)
+    );
+    let output = lab.plete(&["warmup", "show", "mapper", WIDGET_SCOPE]);
+    assert!(!output.status.success());
+    assert!(
+        stderr_of(&output).contains("no warm-up"),
+        "{}",
+        stderr_of(&output)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn warmup_refresh_builds_and_ls_and_show_report_it() {
+    let lab = WarmupLab::new("");
+    // By the store id, as `plete worktree add` takes one.
+    let output = lab.plete(&["warmup", "refresh", "mapper", "acme/widget"]);
+    succeeded(&output);
+    assert!(
+        stderr_of(&output).contains("6 turns"),
+        "{}",
+        stderr_of(&output)
+    );
+
+    let output = lab.plete(&["warmup", "show", "mapper", WIDGET_SCOPE]);
+    succeeded(&output);
+    assert_eq!(stdout_of(&output), "# widget map\nsrc/main.rs starts it\n");
+
+    let listed = stdout_of(&lab.plete(&["warmup"]));
+    let row = listed
+        .lines()
+        .find(|l| l.contains("mapper"))
+        .expect(&listed);
+    assert!(
+        row.contains(WIDGET_SCOPE) && row.contains("fresh"),
+        "{listed}"
+    );
+    assert!(row.contains(" 6 "), "its turns: {listed}");
+    let json = stdout_of(&lab.plete(&["warmup", "ls", "--json"]));
+    let rows: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(rows[0]["turns"], 6);
+    assert_eq!(rows[0]["status"], "fresh");
+
+    // Read-only, headless, in the warm-up's own directory, with no task's.
+    let args = std::fs::read_to_string(lab.scratch.path().join("args")).unwrap();
+    let args: Vec<&str> = args.lines().collect();
+    assert_eq!(args[0], "-p");
+    assert!(args.contains(&"dontAsk"));
+    assert!(args.iter().any(|a| a.contains("Bash(*--output*)")));
+    let cwd = std::fs::read_to_string(lab.scratch.path().join("cwd")).unwrap();
+    assert_eq!(
+        std::path::Path::new(cwd.trim()).canonicalize().unwrap(),
+        lab.dir().join("work").canonicalize().unwrap()
+    );
+    // The worktree is of the default branch, not the user's trunk.
+    let wt = lab.dir().join("work").join(WIDGET_SCOPE);
+    assert!(is_detached(&wt));
+    // The build is logged with its turns and time.
+    let log = lab.actions();
+    assert!(
+        log.contains("warm-up mapper/github.com_acme_widget: 6 turns"),
+        "{log}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn warmup_ls_turns_stale_when_the_default_branch_moves() {
+    let lab = WarmupLab::new("[warmup.refresh]\ncommits = 0\n");
+    succeeded(&lab.plete(&["warmup", "refresh", "mapper", "acme/widget"]));
+    assert!(stdout_of(&lab.plete(&["warmup", "ls"])).contains("fresh"));
+    lab.lab.commit("widget", "more work");
+    succeeded(&lab.plete(&["sync"]));
+    let listed = stdout_of(&lab.plete(&["warmup", "ls"]));
+    assert!(listed.contains("stale: 1 commits since"), "{listed}");
+    // Rebuilt, it is fresh again, at the new commit.
+    succeeded(&lab.plete(&["warmup", "refresh", "mapper"]));
+    let listed = stdout_of(&lab.plete(&["warmup", "ls"]));
+    assert!(listed.contains("fresh"), "{listed}");
+    let head = rev(
+        &lab.lab.home().join("store/github.com/acme/widget"),
+        "origin/main",
+    );
+    let meta = std::fs::read_to_string(lab.dir().join("meta.json")).unwrap();
+    assert!(meta.contains(&head), "{meta}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_refresh_says_why_and_keeps_the_base() {
+    let lab = WarmupLab::new("");
+    succeeded(&lab.plete(&["warmup", "refresh", "mapper", "acme/widget"]));
+    lab.reply(
+        r#"{"type":"result","subtype":"error_max_turns","is_error":true,"num_turns":31}"#,
+        1,
+    );
+    let output = lab.plete(&["warmup", "refresh", "mapper"]);
+    assert!(!output.status.success());
+    assert!(
+        stderr_of(&output).contains("30 turns"),
+        "{}",
+        stderr_of(&output)
+    );
+    let shown = stdout_of(&lab.plete(&["warmup", "show", "mapper", WIDGET_SCOPE]));
+    assert!(shown.contains("widget map"), "{shown}");
+    assert!(lab.actions().contains("\"outcome\":\"failed\""));
+}
+
+#[cfg(unix)]
+#[test]
+fn warmup_refresh_needs_a_scope_for_a_profile_never_built() {
+    let lab = WarmupLab::new("");
+    let output = lab.plete(&["warmup", "refresh", "mapper"]);
+    assert!(!output.status.success());
+    assert!(
+        stderr_of(&output).contains("name the repo"),
+        "{}",
+        stderr_of(&output)
+    );
+    // A profile with no [warmup] is not one.
+    let output = lab.plete(&["warmup", "refresh", "default", "acme/widget"]);
+    assert!(!output.status.success());
+    assert!(
+        stderr_of(&output).contains("no [warmup]"),
+        "{}",
+        stderr_of(&output)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn warmup_clear_removes_the_base_and_its_worktree_through_git() {
+    let lab = WarmupLab::new("");
+    succeeded(&lab.plete(&["warmup", "refresh", "mapper", "acme/widget"]));
+    let trunk = lab.lab.home().join("store/github.com/acme/widget");
+    let wt = lab.dir().join("work").join(WIDGET_SCOPE);
+    let listed = git_stdout(&["worktree", "list", "--porcelain"], &trunk);
+    assert!(listed.contains("warmup/mapper"), "{listed}");
+    assert!(wt.is_dir());
+
+    succeeded(&lab.plete(&["warmup", "clear", "mapper", WIDGET_SCOPE]));
+    assert!(!lab.dir().exists() && !wt.exists());
+    assert!(!lab.lab.home().join("warmup/mapper").exists());
+    let listed = git_stdout(&["worktree", "list", "--porcelain"], &trunk);
+    assert!(!listed.contains("warmup/mapper"), "{listed}");
+    assert!(stdout_of(&lab.plete(&["warmup", "ls"])).contains("no warm-ups"));
+    // Nothing left to clear is not an error.
+    succeeded(&lab.plete(&["warmup", "clear"]));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_task_with_a_parent_may_read_warmups_but_not_rebuild_or_clear_them() {
+    let lab = WarmupLab::new("");
+    succeeded(&lab.plete(&["warmup", "refresh", "mapper", "acme/widget"]));
+    lab.lab.new_task_with("kid", &["--parent", "assistant"]);
+    let env = [("PLETE_AGENT", lab.program.as_str())];
+    let home = lab.lab.home();
+    let as_kid = |args: &[&str]| lab.lab.task_pane("kid").plete(args, &home, &env);
+    succeeded(&as_kid(&["warmup", "ls"]));
+    succeeded(&as_kid(&["warmup", "show", "mapper", WIDGET_SCOPE]));
+    for args in [
+        &["warmup", "refresh", "mapper"][..],
+        &["warmup", "clear"][..],
+    ] {
+        let output = as_kid(args);
+        assert!(!output.status.success(), "{args:?}");
+        let said = stderr_of(&output);
+        assert!(
+            said.contains("task kid may not rebuild or delete a warm-up"),
+            "{said}"
+        );
+        assert!(said.contains("tells its parent"), "{said}");
+        assert!(lab.dir().exists());
+    }
+    // The build `task new` launches may run while it is anchored to the task
+    // whose agent ran `task new`: it is not refused, and it builds.
+    let built = as_kid(&["warmup", "build", "mapper", WIDGET_SCOPE]);
+    succeeded(&built);
+    assert!(
+        !stderr_of(&built).contains("may not"),
+        "{}",
+        stderr_of(&built)
+    );
+    // The user, and a top-level task's agent, may.
+    succeeded(&lab.plete(&["warmup", "refresh", "mapper"]));
+    succeeded(&lab.plete(&["warmup", "clear", "mapper"]));
+}
+
+#[cfg(unix)]
+#[test]
+fn warmup_ls_is_stale_by_the_clock_and_building_while_locked() {
+    let lab = WarmupLab::new("[warmup.refresh]\nevery = \"6h\"\n");
+    succeeded(&lab.plete(&["warmup", "refresh", "mapper", "acme/widget"]));
+    assert!(stdout_of(&lab.plete(&["warmup", "ls"])).contains("fresh"));
+    // Built a day ago.
+    let path = lab.dir().join("meta.json");
+    let mut meta: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let built = meta["built_at"].as_i64().unwrap() - 86_400;
+    meta["built_at"] = built.into();
+    std::fs::write(&path, meta.to_string()).unwrap();
+    let listed = stdout_of(&lab.plete(&["warmup", "ls"]));
+    assert!(
+        listed.contains("stale: refresh schedule passed"),
+        "{listed}"
+    );
+    // A live process holds the key's lock: a build is running.
+    std::fs::write(lab.dir().join(".lock"), format!("{}\n", std::process::id())).unwrap();
+    let listed = stdout_of(&lab.plete(&["warmup", "ls"]));
+    assert!(listed.contains("building"), "{listed}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_build_charges_no_task_and_takes_no_live_slot() {
+    let lab = WarmupLab::new("");
+    lab.lab
+        .new_task_with("kid", &["--parent", "assistant", "--budget", "30m,20turns"]);
+    let usage = || -> Vec<(i64, i64)> {
+        let index = lab.lab.index();
+        let mut stmt = index
+            .prepare("SELECT used_secs, used_turns FROM task_budgets ORDER BY task_id")
+            .unwrap();
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    };
+    let live = || stdout_of(&lab.plete(&["manager", "ls"]));
+    let (before, listed) = (usage(), live());
+    // The task has a budget row, so the comparison is not of nothing.
+    assert!(!before.is_empty());
+    assert!(listed.contains("kid"), "{listed}");
+    succeeded(&lab.plete(&["warmup", "refresh", "mapper", "acme/widget"]));
+    assert_eq!(usage(), before);
+    assert_eq!(live(), listed);
+}
+
+#[cfg(unix)]
+impl WarmupLab {
+    /// `plete task new <name> --repo widget --agent mapper --prompt go`, with
+    /// `more` after it; the task's directory. No tmux here, so a start that is
+    /// made fails, and one that is held does not.
+    fn warm_task(&self, name: &str, more: &[&str]) -> std::process::Output {
+        let mut args = vec![
+            "task", "new", name, "--repo", "widget", "--agent", "mapper", "--prompt", "go",
+        ];
+        args.extend_from_slice(more);
+        self.plete(&args)
+    }
+
+    /// What the index holds of task `slug`'s hold: its build pid and note.
+    fn hold_of(&self, slug: &str) -> Option<(Option<i64>, Option<String>)> {
+        use rusqlite::OptionalExtension;
+        self.lab
+            .index()
+            .query_row(
+                "SELECT w.build_pid, w.note FROM task_warmup w JOIN tasks t ON t.id = w.task_id
+                 WHERE t.slug = ?1",
+                [slug],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .unwrap()
+    }
+
+    /// Wait for the detached build to release `slug`.
+    fn released(&self, slug: &str) -> (Option<i64>, Option<String>) {
+        for _ in 0..300 {
+            if let Some(row @ (None, _)) = self.hold_of(slug) {
+                return row;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!(
+            "task {slug} was never released: {:?}\n{}",
+            self.hold_of(slug),
+            std::fs::read_to_string(self.lab.home().join("warmup/build.log")).unwrap_or_default()
+        );
+    }
+
+    fn fork_base_of(&self, slug: &str) -> Option<String> {
+        use rusqlite::OptionalExtension;
+        self.lab
+            .index()
+            .query_row(
+                "SELECT f.session_id FROM task_fork_base f JOIN tasks t ON t.id = f.task_id
+                 WHERE t.slug = ?1",
+                [slug],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap()
+    }
+
+    fn queued_starts(&self) -> Vec<String> {
+        let index = self.lab.index();
+        let mut stmt = index
+            .prepare(
+                "SELECT t.slug FROM task_start_queue q JOIN tasks t ON t.id = q.task_id
+                 ORDER BY t.slug",
+            )
+            .unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    }
+
+    fn inbox_of(&self, dir: &std::path::Path) -> String {
+        std::fs::read_to_string(dir.join(".plete/inbox.jsonl")).unwrap_or_default()
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn task_new_holds_while_one_build_serves_every_task_that_waits() {
+    let lab = WarmupLab::new("");
+    // The build blocks until the test lets it go.
+    std::fs::write(lab.scratch.path().join("hold"), "").unwrap();
+    let output = lab.warm_task("first", &[]);
+    succeeded(&output);
+    assert!(
+        stderr_of(&output).contains("warming up mapper for"),
+        "returned at once, held: {}",
+        stderr_of(&output)
+    );
+    let first = path_from(&output);
+    let second = path_from(&{
+        let output = lab.warm_task("second", &[]);
+        succeeded(&output);
+        output
+    });
+
+    // Held: its brief waits in its inbox, `task ls` and `warmup ls` say so,
+    // and it is no queued start.
+    assert!(lab.inbox_of(&first).contains("go"));
+    let listed = stdout_of(&lab.plete(&["task", "ls"]));
+    assert_eq!(listed.matches("(warming up)").count(), 2, "{listed}");
+    let (pid, _) = lab.hold_of("first").unwrap();
+    assert_eq!(lab.hold_of("second").unwrap().0, pid, "one build");
+    assert!(lab.queued_starts().is_empty());
+    assert!(lab.fork_base_of("first").is_none());
+    // A message to it waits in its inbox; it does not start the agent cold.
+    let sent = lab.plete(&["task", "send", "first", "also this"]);
+    succeeded(&sent);
+    assert!(lab.inbox_of(&first).contains("also this"));
+    assert!(lab.hold_of("first").unwrap().0.is_some(), "still held");
+    // Nor does opening it.
+    let opened = lab.plete(&["task", "open", "first"]);
+    assert!(
+        stderr_of(&opened).contains("warming up"),
+        "{}",
+        stderr_of(&opened)
+    );
+
+    std::fs::remove_file(lab.scratch.path().join("hold")).unwrap();
+    assert_eq!(lab.released("first").1, None);
+    assert_eq!(lab.released("second").1, None);
+    // One warm-up, not two.
+    assert_eq!(lab.actions().matches("built warm-up mapper/").count(), 1);
+    // The fake claude left no transcript, so the base's size is unknown and
+    // the tasks start cold with its summary after their brief.
+    for dir in [&first, &second] {
+        let inbox = lab.inbox_of(dir);
+        assert!(
+            inbox.contains("go") && inbox.contains("plete-warmup"),
+            "{inbox}"
+        );
+        assert!(inbox.contains("widget map"), "{inbox}");
+    }
+    // They start, in order, once a slot is free.
+    assert_eq!(lab.queued_starts(), ["first", "second"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_build_starts_the_held_task_cold_with_a_warning() {
+    let lab = WarmupLab::new("");
+    lab.reply("not json", 1);
+    let output = lab.warm_task("w", &[]);
+    succeeded(&output);
+    let (_, note) = lab.released("w");
+    assert!(
+        note.as_deref()
+            .is_some_and(|n| n.starts_with("warmup failed")),
+        "{note:?}"
+    );
+    assert!(lab.fork_base_of("w").is_none());
+    assert_eq!(lab.queued_starts(), ["w"]);
+    let listed = stdout_of(&lab.plete(&["task", "ls"]));
+    assert!(listed.contains("warmup failed"), "{listed}");
+    assert!(!listed.contains("(warming up)"), "{listed}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_task_held_by_a_dead_build_is_reaped_by_task_ls() {
+    let lab = WarmupLab::new("");
+    std::fs::write(lab.scratch.path().join("hold"), "").unwrap();
+    succeeded(&lab.warm_task("w", &[]));
+    let (pid, _) = lab.hold_of("w").unwrap();
+    // Kill the build, group and all, so nothing finishes the hold.
+    let pid = pid.unwrap();
+    let _ = std::process::Command::new("kill")
+        .args(["-9", &format!("-{pid}")])
+        .status();
+    for _ in 0..100 {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .output()
+            .unwrap()
+            .status
+            .success();
+        if !alive {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let listed = stdout_of(&lab.plete(&["task", "ls"]));
+    assert!(
+        listed.contains("the build ended without a result"),
+        "{listed}"
+    );
+    assert_eq!(lab.queued_starts(), ["w"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn cold_skips_the_warmup_and_a_fresh_base_is_forked() {
+    let lab = WarmupLab::new("");
+    let output = lab.warm_task("cold", &["--cold"]);
+    assert!(
+        !stderr_of(&output).contains("warming up"),
+        "{}",
+        stderr_of(&output)
+    );
+    assert!(lab.hold_of("cold").is_none());
+    assert!(!lab.dir().exists(), "--cold built nothing");
+
+    succeeded(&lab.plete(&["warmup", "refresh", "mapper", "acme/widget"]));
+    // The fake claude wrote no transcript: say the base is small.
+    let path = lab.dir().join("meta.json");
+    let mut meta: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    meta["base_tokens"] = 1000.into();
+    std::fs::write(&path, meta.to_string()).unwrap();
+    let base = meta["base_session"].as_str().unwrap().to_string();
+
+    // Fresh: no hold, a fork of the base. (Its start itself needs tmux.)
+    let output = lab.warm_task("forked", &[]);
+    assert!(
+        !stderr_of(&output).contains("warming up"),
+        "{}",
+        stderr_of(&output)
+    );
+    assert!(lab.hold_of("forked").is_none());
+    assert_eq!(lab.fork_base_of("forked"), Some(base));
+}

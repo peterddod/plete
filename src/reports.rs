@@ -51,6 +51,8 @@ pub enum StatusEvent {
     /// Its agent did not start: plete could not get it past its trust
     /// prompt, or it ended there.
     StartFailed,
+    /// Its warm-up failed, so it started cold.
+    Warmup,
 }
 
 impl StatusEvent {
@@ -66,6 +68,7 @@ impl StatusEvent {
             StatusEvent::Wake => "wake",
             StatusEvent::Rejected => "rejected",
             StatusEvent::StartFailed => "start failed",
+            StatusEvent::Warmup => "warmup",
         }
     }
 }

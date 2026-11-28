@@ -51,8 +51,8 @@ use clap_complete::CompleteEnv;
 
 use cli::{
     AgentsCommands, Cli, Commands, DoctorCommands, InboxCommands, ManagerCommands, PrCommands,
-    ProjectCommands, ReviewCommands, SetupCommands, TaskCommands, TodoCommands, WatchCommands,
-    WorktreeArgs, WorktreeCommands,
+    ProjectCommands, ReviewCommands, SetupCommands, TaskCommands, TodoCommands, WarmupCommands,
+    WatchCommands, WorktreeArgs, WorktreeCommands,
 };
 
 fn main() -> Result<()> {
@@ -270,6 +270,24 @@ fn run(command: Option<Commands>, wake: Option<waiter::WakeEnv>) -> Result<()> {
                 }
             }
         }
+        Commands::Warmup { command } => {
+            let app = context::App::open()?;
+            match command.unwrap_or(WarmupCommands::Ls { json: false }) {
+                WarmupCommands::Ls { json } => commands::warmup::ls(&app, json)?,
+                WarmupCommands::Show { profile, scope } => {
+                    commands::warmup::show(&app, &profile, &scope)?
+                }
+                WarmupCommands::Refresh { profile, scope } => {
+                    commands::warmup::refresh(&app, &profile, scope.as_deref())?
+                }
+                WarmupCommands::Clear { profile, scope } => {
+                    commands::warmup::clear(&app, profile.as_deref(), scope.as_deref())?
+                }
+                WarmupCommands::Build { profile, scope } => {
+                    commands::warmup::build(&app, &profile, &scope)?
+                }
+            }
+        }
         Commands::Todo { command } => {
             let app = context::App::open()?;
             match command.unwrap_or(TodoCommands::Ls { json: false }) {
@@ -418,6 +436,7 @@ fn run(command: Option<Commands>, wake: Option<waiter::WakeEnv>) -> Result<()> {
                     prompt,
                     pr,
                     agent,
+                    cold,
                     delegation,
                 } => commands::task::new(
                     &app,
@@ -429,6 +448,7 @@ fn run(command: Option<Commands>, wake: Option<waiter::WakeEnv>) -> Result<()> {
                         prompt: prompt.as_deref(),
                         pr,
                         agent: agent.as_deref(),
+                        cold,
                         delegation: &delegation,
                     },
                 )?,
