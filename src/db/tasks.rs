@@ -355,6 +355,36 @@ pub struct BudgetCheck {
     pub level: u8,
     /// Whether this check recorded `level` as told: no other had.
     pub newly: bool,
+    /// The threshold this check claimed a classifier consultation for, when
+    /// asked to under `auto`: exactly one of the checks crossing it has it.
+    pub consult: Option<u8>,
+    /// Whether this check claimed the one report that the row passed the
+    /// auto-growth limit (`max_grows` or `max_growth`) and so is `on`.
+    pub net_hit: bool,
+}
+
+/// The safety net a check under `auto` applies, from `[budget]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Net {
+    pub max_grows: i64,
+    pub max_growth: i64,
+}
+
+impl Net {
+    /// Whether `row` may not be grown any more: it has grown `max_grows`
+    /// times, or each limit it has is `max_growth ×` the one a human set.
+    pub fn spent(self, row: &BudgetRow) -> bool {
+        let unit = |max: Option<i64>, base: Option<i64>| match (max, base.or(max)) {
+            (Some(max), Some(base)) => Some(max >= base.saturating_mul(self.max_growth)),
+            _ => None,
+        };
+        let (secs, turns) = (
+            unit(row.max_secs, row.base_secs),
+            unit(row.max_turns, row.base_turns),
+        );
+        row.grows >= self.max_grows
+            || (secs.is_some() || turns.is_some()) && secs.unwrap_or(true) && turns.unwrap_or(true)
+    }
 }
 
 /// A move of tasks to a new parent, as rows ([`crate::tasks::plan_move`]
@@ -1906,10 +1936,16 @@ impl Database {
     /// one that recorded it; `None` with no budget row. So a limit changed
     /// meanwhile is checked as it now is, and of two checks crossing the
     /// same threshold at once only one tells it.
+    ///
+    /// With `net`, the row is under `auto`: a threshold newly crossed is also
+    /// claimed for one classifier consultation (`consulted`), unless the
+    /// safety net is spent, when the row is `on` for it and the first check
+    /// to see that claims the one report of it (`net_reported`).
     pub fn check_budget(
         &self,
         id: &str,
         level: impl Fn(&BudgetRow, (i64, i64)) -> u8,
+        net: Option<Net>,
     ) -> Result<Option<BudgetCheck>> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1928,13 +1964,89 @@ impl Database {
                 params![id, at],
             )?;
         }
+        let mut consult = None;
+        let mut net_hit = false;
+        if let (Some(net), true, true) = (net, newly, at >= 80) {
+            match net.spent(&row) {
+                false if at > row.consulted => {
+                    tx.execute(
+                        "UPDATE task_budgets SET consulted = ?2 WHERE task_id = ?1",
+                        params![id, at],
+                    )?;
+                    consult = Some(at);
+                }
+                true if !row.net_reported => {
+                    tx.execute(
+                        "UPDATE task_budgets SET net_reported = 1 WHERE task_id = ?1",
+                        params![id],
+                    )?;
+                    net_hit = true;
+                }
+                _ => {}
+            }
+        }
         tx.commit()?;
         Ok(Some(BudgetCheck {
             row,
             used,
             level: at,
             newly,
+            consult,
+            net_hit,
         }))
+    }
+
+    /// Grow `id`'s limits to `to`, as a classifier consulted at `level` on
+    /// the row as `saw` it decided, if it is still so: same limits, same
+    /// grows, and the threshold still the one it was asked about (`warned`
+    /// and `consulted`), read under the write lock. A human change, or
+    /// another check, in between leaves the row alone and this false. Adds
+    /// one to `grows`, tells the thresholds again, keeps the base.
+    pub fn grow_budget(
+        &self,
+        id: &str,
+        saw: &BudgetRow,
+        level: u8,
+        to: (Option<i64>, Option<i64>),
+        last_decision: &str,
+    ) -> Result<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(row) = budget_in(&tx, id)? else {
+            return Ok(false);
+        };
+        if (row.max_secs, row.max_turns, row.grows) != (saw.max_secs, saw.max_turns, saw.grows)
+            || row.warned != level
+            || row.consulted != level
+        {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE task_budgets SET max_secs = ?2, max_turns = ?3, grows = grows + 1,
+               warned = 0, consulted = 0, last_decision = ?4 WHERE task_id = ?1",
+            params![id, to.0, to.1, last_decision],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Record what the classifier last decided about `id`'s budget, as JSON
+    /// (see [`BudgetRow::last_decision`]).
+    pub fn set_last_decision(&self, id: &str, json: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE task_budgets SET last_decision = ?2 WHERE task_id = ?1",
+            params![id, json],
+        )?;
+        Ok(())
+    }
+
+    /// Claim the one report that `id` passed the auto-growth limit: true for
+    /// the caller that first does so since a human last set the limits.
+    pub fn claim_net_report(&self, id: &str) -> Result<bool> {
+        Ok(self.conn().execute(
+            "UPDATE task_budgets SET net_reported = 1 WHERE task_id = ?1 AND net_reported = 0",
+            params![id],
+        )? > 0)
     }
 
     /// Record the last threshold told about `id`'s budget: 0, 80 or 100.

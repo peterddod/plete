@@ -1232,11 +1232,11 @@ mod tests {
             Some(pct) if pct >= 80 => 80,
             _ => 0,
         };
-        let first = app.db.check_budget("m", level).unwrap().unwrap();
+        let first = app.db.check_budget("m", level, None).unwrap().unwrap();
         assert_eq!((first.level, first.newly), (100, true));
         // A second check at once tells nothing, though it still pauses.
         app.db.set_run_state("m", RunState::Run, None).unwrap();
-        let second = app.db.check_budget("m", level).unwrap().unwrap();
+        let second = app.db.check_budget("m", level, None).unwrap().unwrap();
         assert_eq!((second.level, second.newly), (100, false));
         assert_eq!(get(&app, "m").run_state, RunState::Paused);
         // A limit raised before a check is checked as raised: no pause, and
@@ -1250,7 +1250,7 @@ mod tests {
         assert_eq!(enforce(&app, &get(&app, "w")).unwrap(), Threshold::Warn80);
         app.db.charge("w", 0, 4).unwrap();
         assert_eq!(enforce(&app, &get(&app, "w")).unwrap(), Threshold::Hit100);
-        assert!(app.db.check_budget("nothing", level).unwrap().is_none());
+        assert!(app.db.check_budget("nothing", level, None).unwrap().is_none());
     }
 
     #[test]
