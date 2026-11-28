@@ -18590,6 +18590,15 @@ fn a_task_with_a_parent_may_read_warmups_but_not_rebuild_or_clear_them() {
         assert!(said.contains("tells its parent"), "{said}");
         assert!(lab.dir().exists());
     }
+    // The build `task new` launches may run while it is anchored to the task
+    // whose agent ran `task new`: it is not refused, and it builds.
+    let built = as_kid(&["warmup", "build", "mapper", WIDGET_SCOPE]);
+    succeeded(&built);
+    assert!(
+        !stderr_of(&built).contains("may not"),
+        "{}",
+        stderr_of(&built)
+    );
     // The user, and a top-level task's agent, may.
     succeeded(&lab.plete(&["warmup", "refresh", "mapper"]));
     succeeded(&lab.plete(&["warmup", "clear", "mapper"]));
@@ -18746,6 +18755,18 @@ fn task_new_holds_while_one_build_serves_every_task_that_waits() {
     assert_eq!(lab.hold_of("second").unwrap().0, pid, "one build");
     assert!(lab.queued_starts().is_empty());
     assert!(lab.fork_base_of("first").is_none());
+    // A message to it waits in its inbox; it does not start the agent cold.
+    let sent = lab.plete(&["task", "send", "first", "also this"]);
+    succeeded(&sent);
+    assert!(lab.inbox_of(&first).contains("also this"));
+    assert!(lab.hold_of("first").unwrap().0.is_some(), "still held");
+    // Nor does opening it.
+    let opened = lab.plete(&["task", "open", "first"]);
+    assert!(
+        stderr_of(&opened).contains("warming up"),
+        "{}",
+        stderr_of(&opened)
+    );
 
     std::fs::remove_file(lab.scratch.path().join("hold")).unwrap();
     assert_eq!(lab.released("first").1, None);

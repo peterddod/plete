@@ -59,8 +59,6 @@ pub enum Decision {
 /// Everything [`decide`] depends on.
 pub struct Facts<'a> {
     pub cfg: Option<&'a Config>,
-    /// `--cold`.
-    pub cold: bool,
     pub can_fork: bool,
     /// The harness can run the warm-up headless.
     pub can_build: bool,
@@ -75,7 +73,7 @@ pub fn decide(f: &Facts) -> Decision {
         return Decision::Plain;
     };
     // A harness that can neither fork nor build has no warm-up to be told of.
-    if f.cold || !f.can_build {
+    if !f.can_build {
         return Decision::Plain;
     }
     if !f.scope {
@@ -184,7 +182,6 @@ pub fn gate(
     });
     let decision = decide(&Facts {
         cfg: Some(cfg),
-        cold: false,
         can_fork: spec.harness.can_fork(),
         can_build,
         scope: source.is_some(),
@@ -194,7 +191,7 @@ pub fn gate(
     match decision {
         Decision::Plain => task::start_new(app, task, prompt),
         Decision::Cold(why) => {
-            wait::cold(app, task, &profile.name, &scope, &why);
+            wait::cold(app, task, &profile.name, &scope, &why, false);
             task::start_new(app, task, prompt)
         }
         Decision::Fork { base, work } => {
@@ -205,7 +202,7 @@ pub fn gate(
             let prompt = with_context(prompt, &text, &profile.name, &scope);
             task::start_new(app, task, &prompt)
         }
-        Decision::Build => match wait::hold(app, task, &profile.name, &scope, prompt) {
+        Decision::Build => match wait::hold(app, task, &profile.name, &scope, cfg, prompt) {
             Ok(()) => {
                 let start = task::Start {
                     outcome: task::StartOutcome::WarmingUp {
@@ -220,7 +217,7 @@ pub fn gate(
                 Ok(())
             }
             Err(e) => {
-                wait::cold(app, task, &profile.name, &scope, &format!("{e:#}"));
+                wait::cold(app, task, &profile.name, &scope, &format!("{e:#}"), true);
                 task::start_new(app, task, prompt)
             }
         },
@@ -249,7 +246,6 @@ mod tests {
     fn facts<'a>(cfg: Option<&'a Config>, base: Option<Ready>) -> Facts<'a> {
         Facts {
             cfg,
-            cold: false,
             can_fork: true,
             can_build: true,
             scope: true,
@@ -266,14 +262,6 @@ mod tests {
         };
         let table: Vec<(&str, Facts, Decision)> = vec![
             ("no [warmup]", facts(None, None), Decision::Plain),
-            (
-                "--cold",
-                Facts {
-                    cold: true,
-                    ..facts(Some(&cfg), None)
-                },
-                Decision::Plain,
-            ),
             (
                 "fresh and small",
                 facts(Some(&cfg), Some(ready(Some(1000), Some("ctx")))),

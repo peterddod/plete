@@ -1455,14 +1455,11 @@ fn node_only(command: Option<&Commands>) -> Option<&'static str> {
     match command? {
         Commands::Todo { .. } => Some("keep the assistant's todo list"),
         // They spend a headless session or delete what others share; its
-        // parent decides.
+        // parent decides. Not `build`, which is internal: `task new` launches
+        // it, and while that runs under a task's agent the build is anchored
+        // to the task by its process ancestry, whatever its environment says.
         Commands::Warmup {
-            command:
-                Some(
-                    WarmupCommands::Refresh { .. }
-                    | WarmupCommands::Clear { .. }
-                    | WarmupCommands::Build { .. },
-                ),
+            command: Some(WarmupCommands::Refresh { .. } | WarmupCommands::Clear { .. }),
         } => Some("rebuild or delete a warm-up"),
         Commands::Brief { .. } => Some("read what was kept for the assistant"),
         // Only `plete review` starts one, and a Node may not review.
@@ -2151,11 +2148,9 @@ mod tests {
         };
         assert_eq!(only_root(&["warmup", "ls"]), None);
         assert_eq!(only_root(&["warmup", "show", "p", "s"]), None);
-        for args in [
-            &["warmup", "refresh", "p"][..],
-            &["warmup", "clear"],
-            &["warmup", "build", "p", "s"],
-        ] {
+        // The build `task new` launches may run anchored to the task that made it.
+        assert_eq!(only_root(&["warmup", "build", "p", "s"]), None);
+        for args in [&["warmup", "refresh", "p"][..], &["warmup", "clear"]] {
             assert_eq!(only_root(args), Some("rebuild or delete a warm-up"));
         }
     }

@@ -604,7 +604,9 @@ const MIGRATIONS: &[&str] = &[
         profile TEXT NOT NULL,
         scope TEXT NOT NULL,
         build_pid INTEGER,
-        note TEXT
+        note TEXT,
+        -- when a hold is given up on, whatever the build's pid says
+        due_at INTEGER NOT NULL DEFAULT 0
     );
     ",
 ];

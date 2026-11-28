@@ -216,7 +216,7 @@ pub fn build(app: &App, profile: &str, scope: &str) -> Result<()> {
         },
         Err(e) => wait::Outcome::Failed(format!("{e:#}")),
     };
-    wait::finish(app, profile, scope, &outcome)?;
+    wait::finish(app, profile, scope, None, &outcome)?;
     for warning in crate::manager::run::drain(app)? {
         eprintln!("plete: {warning}");
     }
