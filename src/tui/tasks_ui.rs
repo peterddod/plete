@@ -1791,6 +1791,9 @@ fn notes(ui: &TasksUi, at: At, node: Option<&NodeInfo>) -> Vec<String> {
     if node.queued {
         notes.push("queued".into());
     }
+    if node.warming {
+        notes.push("warming up".into());
+    }
     notes
 }
 
@@ -3730,6 +3733,7 @@ mod tests {
             inbox: Some(0),
             pr: None,
             queued: false,
+            warming: false,
             ask: None,
             done: false,
             children: 0,

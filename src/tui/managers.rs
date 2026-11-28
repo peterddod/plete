@@ -60,6 +60,8 @@ pub struct NodeInfo {
     pub pr: Option<String>,
     /// Its start waits on `max_live`.
     pub queued: bool,
+    /// Its start waits on a warm-up build.
+    pub warming: bool,
     /// What it asks of its parent and has not moved on from
     /// ([`manager::open_ask`]): the report's id and kind, and whether it
     /// was passed to the user.
@@ -254,6 +256,7 @@ pub(super) fn row_urgency(row: &TaskRow, info: Option<&TreeInfo>) -> Urgency {
 pub fn gather(app: &App, tmux_ok: bool) -> Result<TreeInfo> {
     let queued_starts: HashSet<String> =
         app.db.queued_starts()?.into_iter().map(|t| t.id).collect();
+    let warming: HashSet<String> = app.db.warming_up_ids()?.into_iter().collect();
     let mut info = TreeInfo {
         live: match tmux_ok {
             true => run::live_set(app)?,
@@ -310,6 +313,7 @@ pub fn gather(app: &App, tmux_ok: bool) -> Result<TreeInfo> {
             inbox: messages::try_peek(&tasks::task_dir(app, task)).map(|q| q.len()),
             pr,
             queued: queued_starts.contains(&task.id),
+            warming: warming.contains(&task.id),
             ask: manager::open_ask(app, task)?.map(|r| (r.id, r.kind, r.needs_user)),
             done: last.is_some_and(|r| r.kind == ReportKind::Done),
             children: app.db.child_count(&task.id, true)?,
@@ -613,6 +617,7 @@ mod tests {
                 inbox: Some(0),
                 pr: None,
                 queued: false,
+                warming: false,
                 ask: Some((report, ReportKind::Blocked, user)),
                 done: false,
                 children: 0,
