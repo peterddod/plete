@@ -44,6 +44,14 @@ manager was; `plete manager new` still makes one, as a deprecated alias.)
   with `plete report answer <id> "…"`, or pass it to the user with
   `plete report escalate <id>`; `plete report ls` lists what you hold.
 
+## Budget modes
+
+Under `off` a task's limits are recorded and inert. Under `auto`, a classifier
+decides when a task crosses 80% or 100% of a limit (grow, stop or ask): do not
+raise its budget yourself while one is pending, and a `question` from it asks
+you to raise the budget (`plete task budget`) and resume it, or to leave it
+paused. `plete task budget <task>` shows the mode and the last decision.
+
 ## Steering
 
 - `plete task send <task> "<message>"` tells it something.

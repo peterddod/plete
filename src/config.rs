@@ -1010,24 +1010,30 @@ pub const DEFAULT_MAX_GROWS: u32 = 3;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BudgetConfig {
-    /// `"on"` (default), `"off"` or `"auto"`.
+    /// `"on"` (default): a budget warns at 80% and pauses at 100%. `"off"`:
+    /// limits are recorded and inert. `"auto"`: at 80% and at 100% a
+    /// classifier decides whether to grow the limit, stop the task or ask.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
 
-    /// Grows by auto before the classifier is no longer asked (default: 3).
+    /// Grows by auto before the classifier is no longer asked and the row
+    /// is held as under `on` (default: 3). A person's change restarts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_grows: Option<u32>,
 
-    /// How many times the limit a human set a row may grow to (default: 3).
+    /// A multiple: auto never grows a limit past this many times what a
+    /// person set (default: 3). A person's change restarts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_growth: Option<u32>,
 
-    /// The model the classifier runs (default: `"haiku"`).
+    /// The model the classifier runs, as `{model}` in its command (default:
+    /// `"haiku"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub classifier_model: Option<String>,
 
     /// The classifier's command line, `{model}` substituted (default: the
-    /// harness's). It runs with plete's own variables (`PLETE_*`, `JEET_*`)
+    /// harness's tool-less one-shot mode; a harness without one needs this).
+    /// It reads the prompt on stdin and prints one JSON object. It runs with plete's own variables (`PLETE_*`, `JEET_*`)
     /// removed from its environment and nothing else, so its login works.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub classifier_command: Option<String>,

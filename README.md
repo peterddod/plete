@@ -1271,6 +1271,58 @@ the parent's limit and is held when it pauses. Switching to `on` re-checks every
 limit at once and may pause tasks already over. A review's caps follow
 `[budget] mode` only. Editing it in config.toml takes effect at the next
 charge.
+**Auto mode.** `[budget] mode = "auto"` (or `--budget-mode auto` on a task) has
+a classifier decide at 80% and at 100% of a limit, instead of the warning and
+the pause alone. At the crossing the hook that saw it starts one detached
+`plete budget classify` and goes on; it never waits. At 100% the task is
+paused first, as under `on`, so a slow or dead classifier leaves today's
+behaviour. The classifier is a fresh, tool-less, one-shot model call, not a
+task: no worktree, no budget, no pane and no `max_live` slot. It reads a
+bundle of at most about 24 KB, fenced as data the task wrote: its brief, mode,
+limits and use, its last 10 turns, the tail of its `actions.log`, each
+worktree's diff and commits, and its last reports (and its children's). It
+answers one JSON object, `grow` (with `by`), `stop` or `ask`, with a reason.
+
+- `grow` raises the limit by at least 10m or 5 turns and at most doubling it,
+  cut to what is left above it as a person's `+` is, and to the safety net
+  below; with less than the least step of room it is a `stop` ("no room
+  above"). A task its budget paused is resumed (and what its budget paused
+  below it, if within its own limits); one a person paused or stopped is
+  not. Its parent gets `budget grown +1h by auto: <reason> (grow 2 of 3)`.
+  The user is told nothing.
+- `stop` pauses the task, by its budget (never stopped: `plete task resume`
+  works), and its parent gets `blocked`. `ask` pauses it and its parent gets a
+  `question`; answer it by raising the budget and resuming. The user is
+  told for both, as stuck.
+- If the classifier cannot be started, fails, times out or answers nonsense, it
+  is `on` for that crossing: the pause stands at 100%, the user is told it
+  failed, and at 80% the usual warning is sent late. It is not retried; 100%
+  asks again.
+- **Safety net.** Per row, `[budget] max_grows` (default 3) grows, then
+  `max_growth` (default 3): the limit never passes that multiple of what a
+  person set. Past either, `auto` acts as `on` for the row, and the parent is
+  told once: `auto-growth limit reached; paused as in on mode`. A person's
+  `+` or `=` on `plete task budget` restarts the count and the base. A task
+  that loops can look productive, so the net, not the classifier, is the
+  protection.
+- Every outcome, failures included, is one `budget.classify` line in the
+  task's `actions.log` (and the assistant's, for a task directly under it): level,
+  decision, `by`, `applied`, reason, model, input size, duration and outcome
+  (`done`, `failed` or `skipped`, when a person changed the limit first).
+  `plete task budget <task>` and `plete task show` show the grows used and
+  the last decision.
+- `[budget] classifier_model` (default `haiku`), `classifier_command` (default:
+  the harness's own tool-less mode; for Claude Code `claude -p --model {model}
+  --tools "" --strict-mcp-config --setting-sources "" --disable-slash-commands
+  --no-session-persistence --no-chrome`, checked against 2.1.327; any other
+  harness needs it set) and `classifier_timeout_secs` (default 90). The command
+  runs in an empty temporary directory with `PLETE_*` and `JEET_*` removed from its
+  environment and nothing else, so its login works. The prompt is
+  `budget-classifier.md`, overridable in `$PLETE_HOME/templates/`. A call is
+  roughly 6-12k input tokens on a cheap model, at most `max_grows + 1` per row
+  plus one per ancestor row crossed, and charged to no budget. `[review]` caps
+  are held as `on` under `auto`.
+
 In the TUI's agents view an `off` task's limit shows as a bold `BUDGET OFF` in
 place of its use, with no `budget %` note or `$`; the header says `budgets: off`
 whenever `[budget] mode` or any task in the tree is off; and an `auto` task that
