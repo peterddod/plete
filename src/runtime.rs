@@ -143,8 +143,12 @@ pub fn ensure_running(
                 })
             }
             StartGate::Held(holder) => bail!(run::held_refusal(task, &holder)),
+            StartGate::Warming => bail!(warming_refusal(task)),
         },
-        Admission::Bypass => run::admit_over(app, task)?,
+        Admission::Bypass => match app.db.warming_up(&task.id)? {
+            true => bail!(warming_refusal(task)),
+            false => run::admit_over(app, task)?,
+        },
     };
     let mut running = match &inbox {
         Some(inbox) => start_with_inbox(app, task, session, inbox, &guard)?,
@@ -567,6 +571,14 @@ pub fn first_prompt_refusal_for(app: &App, slug: &str) -> Option<String> {
         Some(_) => None,
         None => Some(no_first_prompt(&spec, slug)),
     }
+}
+
+/// Why a task held for a warm-up build is not started by hand.
+fn warming_refusal(task: &TaskRecord) -> String {
+    format!(
+        "task {} is warming up: its agent starts with its brief when the warm-up ends",
+        task.slug
+    )
 }
 
 /// The agent's command line. When its harness supports it, it resumes or

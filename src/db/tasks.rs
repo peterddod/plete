@@ -1055,6 +1055,148 @@ impl Database {
             .optional()?)
     }
 
+    /// Hold task `id`'s start for the warm-up of `profile` for `scope`, built
+    /// by process `pid`.
+    pub fn hold_warmup(
+        &self,
+        id: &str,
+        profile: &str,
+        scope: &str,
+        pid: i64,
+        due_at: i64,
+    ) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO task_warmup (task_id, profile, scope, build_pid, due_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(task_id) DO UPDATE SET profile = excluded.profile,
+                 scope = excluded.scope, build_pid = excluded.build_pid, note = NULL,
+                 due_at = excluded.due_at",
+            params![id, profile, scope, pid, due_at],
+        )?;
+        Ok(())
+    }
+
+    /// The tasks held on build `old` of `profile` for `scope` wait on `new`:
+    /// the build was replaced.
+    pub fn repoint_warmup(&self, profile: &str, scope: &str, old: i64, new: i64) -> Result<()> {
+        self.conn().execute(
+            "UPDATE task_warmup SET build_pid = ?4
+             WHERE profile = ?1 AND scope = ?2 AND build_pid = ?3",
+            params![profile, scope, old, new],
+        )?;
+        Ok(())
+    }
+
+    /// Record that task `id` starts cold, without a hold: `note` says why.
+    pub fn note_warmup(&self, id: &str, profile: &str, scope: &str, note: &str) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO task_warmup (task_id, profile, scope, build_pid, note)
+             VALUES (?1, ?2, ?3, NULL, ?4)
+             ON CONFLICT(task_id) DO UPDATE SET build_pid = NULL, note = excluded.note",
+            params![id, profile, scope, note],
+        )?;
+        Ok(())
+    }
+
+    /// The process building the warm-up of `profile` for `scope`, if a task
+    /// waits on one.
+    pub fn warmup_build_pid(&self, profile: &str, scope: &str) -> Result<Option<i64>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT build_pid FROM task_warmup
+                 WHERE profile = ?1 AND scope = ?2 AND build_pid IS NOT NULL",
+                params![profile, scope],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Every build a task waits on: profile, scope, pid and the earliest
+    /// time a task held on it is given up on.
+    pub fn warmup_builds(&self) -> Result<Vec<(String, String, i64, i64)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT profile, scope, build_pid, MIN(due_at) FROM task_warmup
+             WHERE build_pid IS NOT NULL GROUP BY profile, scope, build_pid
+             ORDER BY profile, scope",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The tasks held for the warm-up of `profile` for `scope`, oldest first;
+    /// only those on build `pid`, and past their deadline at `overdue_at`,
+    /// if given.
+    pub fn warmup_waiters(
+        &self,
+        profile: &str,
+        scope: &str,
+        pid: Option<i64>,
+        overdue_at: Option<i64>,
+    ) -> Result<Vec<TaskRecord>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {} FROM task_warmup w JOIN tasks t ON t.id = w.task_id
+             WHERE w.profile = ?1 AND w.scope = ?2 AND w.build_pid IS NOT NULL
+               AND (?3 IS NULL OR w.build_pid = ?3)
+               AND (?4 IS NULL OR w.due_at < ?4)
+             ORDER BY t.created_at, w.rowid",
+            prefixed_columns("t")
+        ))?;
+        let rows = stmt.query_map(params![profile, scope, pid, overdue_at], task_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Let task `id` go: its hold ends, and `note` says why it starts cold,
+    /// if it does. True for the one call that ended it, so two that race
+    /// (the build and a reaper) start the task once.
+    pub fn release_warmup(&self, id: &str, note: Option<&str>) -> Result<bool> {
+        let released = self.conn().execute(
+            "UPDATE task_warmup SET build_pid = NULL, note = ?2
+             WHERE task_id = ?1 AND build_pid IS NOT NULL",
+            params![id, note],
+        )?;
+        Ok(released == 1)
+    }
+
+    /// Whether task `id`'s start is held for a warm-up.
+    pub fn warming_up(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT 1 FROM task_warmup WHERE task_id = ?1 AND build_pid IS NOT NULL",
+                params![id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// The tasks held for a warm-up.
+    pub fn warming_up_ids(&self) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt =
+            conn.prepare("SELECT task_id FROM task_warmup WHERE build_pid IS NOT NULL")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Why task `id` started cold, if its warm-up did not give it a fork.
+    pub fn warmup_note(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT note FROM task_warmup WHERE task_id = ?1",
+                params![id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
     /// A task's own PR policy, if it was given one.
     pub fn task_pr(&self, id: &str) -> Result<Option<PrMode>> {
         let pr: Option<Option<String>> = self
@@ -2288,6 +2430,54 @@ mod tests {
             Some(("base-2".to_string(), PathBuf::from("/w/two")))
         );
         assert_eq!(db.task_fork_base("other").unwrap(), None);
+    }
+
+    #[test]
+    fn a_warmup_hold_is_released_once_and_leaves_its_note() {
+        let (_dir, db) = open();
+        db.insert_task(&task("a", "first", 1)).unwrap();
+        db.insert_task(&task("b", "second", 2)).unwrap();
+        db.hold_warmup("a", "prof", "repo", 7, 100).unwrap();
+        db.hold_warmup("b", "prof", "repo", 7, 200).unwrap();
+        assert!(db.warming_up("a").unwrap());
+        assert_eq!(db.warmup_build_pid("prof", "repo").unwrap(), Some(7));
+        assert_eq!(
+            db.warmup_builds().unwrap(),
+            [("prof".to_string(), "repo".to_string(), 7, 100)]
+        );
+        // Build 7 is replaced by 8: those waiting on it follow, and a
+        // finisher of 7 alone finds none.
+        db.repoint_warmup("prof", "repo", 7, 8).unwrap();
+        assert!(db
+            .warmup_waiters("prof", "repo", Some(7), None)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            db.warmup_waiters("prof", "repo", Some(8), None)
+                .unwrap()
+                .len(),
+            2
+        );
+        db.repoint_warmup("prof", "repo", 8, 7).unwrap();
+        let waiting: Vec<_> = db
+            .warmup_waiters("prof", "repo", None, None)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(waiting, ["a", "b"]);
+        assert!(db.release_warmup("a", Some("warmup failed: x")).unwrap());
+        // The second release finds nothing to release.
+        assert!(!db.release_warmup("a", None).unwrap());
+        assert!(!db.warming_up("a").unwrap());
+        assert_eq!(
+            db.warmup_note("a").unwrap().as_deref(),
+            Some("warmup failed: x")
+        );
+        assert_eq!(db.warming_up_ids().unwrap(), ["b"]);
+        assert_eq!(db.warmup_note("b").unwrap(), None);
+        db.note_warmup("b", "prof", "repo", "no repo").unwrap();
+        assert!(!db.warming_up("b").unwrap());
     }
 
     #[test]
