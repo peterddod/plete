@@ -724,6 +724,10 @@ pub fn report_queued(app: &App, task: &TaskRecord, live: u32, max: u32, since: i
 /// status line, not stderr).
 pub fn drain(app: &App) -> Result<Vec<String>> {
     let mut warnings = Vec::new();
+    // Tasks held for a warm-up whose build died start (cold) with what queued.
+    if let Err(e) = crate::warmup::wait::reap(app) {
+        warnings.push(format!("could not reap a dead warm-up build: {e:#}"));
+    }
     if !tmux::may_start_session() {
         return Ok(warnings);
     }

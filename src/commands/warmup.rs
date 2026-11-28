@@ -12,7 +12,8 @@ use crate::projects;
 use crate::warmup::build::{self, Ensured};
 use crate::warmup::cache::{self, Meta};
 use crate::warmup::config::Config;
-use crate::warmup::{lock, root};
+use crate::warmup::gate::Ready;
+use crate::warmup::{lock, root, wait};
 
 /// Every warm-up kept, as (profile, scope), sorted.
 pub fn kept(app: &App) -> Vec<(String, String)> {
@@ -201,6 +202,37 @@ fn refresh_one(app: &App, profile: &str, scope: &str) -> Result<Meta> {
     match build::ensure(app, &profile, &cfg, &source, true)? {
         Ensured::Built(meta) | Ensured::Fresh(meta) => Ok(meta),
     }
+}
+
+/// What `task new` launches, detached: build the warm-up (or find it fresh),
+/// then start the tasks held for it, as forks of it or, if it failed, cold.
+pub fn build(app: &App, profile: &str, scope: &str) -> Result<()> {
+    let built = refresh_one_unforced(app, profile, scope);
+    let outcome = match &built {
+        Ok((cfg, can_fork, ready)) => wait::Outcome::Built {
+            cfg,
+            can_fork: *can_fork,
+            ready: ready.clone(),
+        },
+        Err(e) => wait::Outcome::Failed(format!("{e:#}")),
+    };
+    wait::finish(app, profile, scope, &outcome)?;
+    for warning in crate::manager::run::drain(app)? {
+        eprintln!("plete: {warning}");
+    }
+    built.map(|_| ())
+}
+
+/// A fresh base for `scope`, built if it is not, and what a task gets of it.
+fn refresh_one_unforced(app: &App, profile: &str, scope: &str) -> Result<(Config, bool, Ready)> {
+    let (profile, cfg) = warmup_profile(app, profile, Some(scope))?;
+    let source = build::source_for(app, cfg.per, scope)?;
+    let spec = AgentSpec::from_config(&app.config)?;
+    let meta = match build::ensure(app, &profile, &cfg, &source, false)? {
+        Ensured::Built(meta) | Ensured::Fresh(meta) => meta,
+    };
+    let dir = cache::dir(&root(&app.home), &profile.name, &source.scope())?;
+    Ok((cfg, spec.harness.can_fork(), Ready::of(&dir, &meta)))
 }
 
 pub fn clear(app: &App, profile: Option<&str>, scope: Option<&str>) -> Result<()> {

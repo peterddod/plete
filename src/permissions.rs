@@ -1457,7 +1457,12 @@ fn node_only(command: Option<&Commands>) -> Option<&'static str> {
         // They spend a headless session or delete what others share; its
         // parent decides.
         Commands::Warmup {
-            command: Some(WarmupCommands::Refresh { .. } | WarmupCommands::Clear { .. }),
+            command:
+                Some(
+                    WarmupCommands::Refresh { .. }
+                    | WarmupCommands::Clear { .. }
+                    | WarmupCommands::Build { .. },
+                ),
         } => Some("rebuild or delete a warm-up"),
         Commands::Brief { .. } => Some("read what was kept for the assistant"),
         // Only `plete review` starts one, and a Node may not review.
@@ -2133,6 +2138,7 @@ mod tests {
             &["warmup", "show", "p", "s"],
             &["warmup", "refresh", "p"],
             &["warmup", "clear"],
+            &["warmup", "build", "p", "s"],
         ] {
             assert_eq!(gate_of(args), Gate::Free, "{args:?}");
         }
@@ -2145,7 +2151,11 @@ mod tests {
         };
         assert_eq!(only_root(&["warmup", "ls"]), None);
         assert_eq!(only_root(&["warmup", "show", "p", "s"]), None);
-        for args in [&["warmup", "refresh", "p"][..], &["warmup", "clear"]] {
+        for args in [
+            &["warmup", "refresh", "p"][..],
+            &["warmup", "clear"],
+            &["warmup", "build", "p", "s"],
+        ] {
             assert_eq!(only_root(args), Some("rebuild or delete a warm-up"));
         }
     }
@@ -3220,6 +3230,7 @@ mod tests {
             (&["warmup", "show", "p", "s"], true),
             (&["warmup", "refresh", "p"], true),
             (&["warmup", "clear"], true),
+            (&["warmup", "build", "p", "s"], true),
             (&["todo"], true),
             (&["todo", "ls"], true),
             (&["todo", "add", "x"], true),
