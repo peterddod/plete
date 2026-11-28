@@ -936,7 +936,7 @@ fn set_budget_for(
 /// What `plete task budget <task>` says with no change: its limits and use,
 /// its mode and where that comes from, what auto has grown, and the last
 /// decision.
-fn budget_text(app: &App, caller: &Caller, task: &TaskRecord) -> Result<String> {
+pub(crate) fn budget_text(app: &App, caller: &Caller, task: &TaskRecord) -> Result<String> {
     let row = app.db.budget(&task.id)?.unwrap_or_default();
     let (secs, turns) = app.db.subtree_used(&task.id)?;
     let limits = Limits {

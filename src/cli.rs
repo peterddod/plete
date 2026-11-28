@@ -685,12 +685,15 @@ pub struct Delegation {
 #[derive(Subcommand)]
 pub enum BudgetCommands {
     /// Ask the classifier what to do with a task that crossed a threshold,
-    /// and print its answer; applies nothing
+    /// and print its answer; applies nothing unless --apply
     Classify {
         task: String,
         /// The threshold crossed, in per cent
         #[arg(long, value_parser = ["80", "100"])]
         level: String,
+        /// Do what it answers (what a crossing under `auto` runs, detached)
+        #[arg(long)]
+        apply: bool,
     },
 }
 
@@ -1160,12 +1163,12 @@ mod tests {
     #[test]
     fn the_hidden_classify_command_takes_a_task_and_a_level() {
         let Some(Commands::Budget {
-            command: BudgetCommands::Classify { task, level },
+            command: BudgetCommands::Classify { task, level, apply },
         }) = parse(&["budget", "classify", "m", "--level", "80"]).command
         else {
             panic!("expected budget classify");
         };
-        assert_eq!((task.as_str(), level.as_str()), ("m", "80"));
+        assert_eq!((task.as_str(), level.as_str(), apply), ("m", "80", false));
         let bad = |args: &[&str]| {
             Cli::try_parse_from(std::iter::once("plete").chain(args.iter().copied())).is_err()
         };

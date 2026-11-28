@@ -2030,6 +2030,19 @@ impl Database {
         Ok(true)
     }
 
+    /// Put `id`'s limits and grows as an earlier auto growth left them, base
+    /// untouched. For tests of what a row that has grown does.
+    #[cfg(test)]
+    pub fn set_grown(&self, id: &str, secs: Option<i64>, turns: Option<i64>, grows: i64) {
+        self.conn()
+            .execute(
+                "UPDATE task_budgets SET max_secs = ?2, max_turns = ?3, grows = ?4
+                 WHERE task_id = ?1",
+                params![id, secs, turns, grows],
+            )
+            .unwrap();
+    }
+
     /// Record what the classifier last decided about `id`'s budget, as JSON
     /// (see [`BudgetRow::last_decision`]).
     pub fn set_last_decision(&self, id: &str, json: &str) -> Result<()> {

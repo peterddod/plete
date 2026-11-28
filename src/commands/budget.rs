@@ -1,8 +1,6 @@
 //! `plete budget`: what plete itself runs for budgets, hidden.
 
-use std::time::{Duration, Instant};
-
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 use crate::cli::BudgetCommands;
 use crate::context::App;
@@ -11,9 +9,15 @@ use crate::tasks;
 
 pub fn run(app: &App, command: BudgetCommands) -> Result<()> {
     match command {
-        BudgetCommands::Classify { task, level } => {
-            println!("{}", classify(app, &task, level.parse()?)?);
-            Ok(())
+        BudgetCommands::Classify { task, level, apply } => {
+            let level = level.parse()?;
+            match apply {
+                true => classifier::apply(app, &tasks::find(app, &task)?, level),
+                false => {
+                    println!("{}", classify(app, &task, level)?);
+                    Ok(())
+                }
+            }
         }
     }
 }
@@ -22,39 +26,26 @@ pub fn run(app: &App, command: BudgetCommands) -> Result<()> {
 /// return its answer as JSON. Applies nothing: the result of a dry run.
 fn classify(app: &App, key: &str, level: u8) -> Result<serde_json::Value> {
     let task = tasks::find(app, key)?;
-    let policy = app.config.budget_policy()?;
     let row = app.db.budget(&task.id)?.unwrap_or_default();
-    let bounds = classifier::Bounds::of(&row);
-    let bundle = classifier::build_bundle(app, &task, level, &bounds)?;
-    let prompt = classifier::prompt(app, &bundle)?;
-    let (invocation, _dir) = classifier::build_invocation(app, &policy)?;
-    let started = Instant::now();
-    let answer = classifier::run(
-        &invocation,
-        &prompt,
-        Duration::from_secs(policy.classifier_timeout_secs),
-    )
-    .with_context(|| format!("the classifier ({})", policy.classifier_model))?;
-    let decision = classifier::parse_decision(&answer)?;
+    let consulted = classifier::consult(app, &task, level, &row)?;
+    let decision = &consulted.decision;
     let grow = match decision.by {
-        Some(by) => Some(budget_label(classifier::clamp_grow(by, &bounds)?)),
+        Some(by) => Some(classifier::plus_label(classifier::clamp_grow(
+            by,
+            &consulted.bounds,
+        )?)),
         None => None,
     };
     Ok(serde_json::json!({
         "level": level,
         "decision": decision.kind.as_str(),
-        "by": decision.by.map(budget_label),
+        "by": decision.by.map(classifier::plus_label),
         "clamped": grow,
         "reason": decision.reason,
-        "model": policy.classifier_model,
-        "input_bytes": prompt.len(),
-        "duration_ms": started.elapsed().as_millis() as u64,
+        "model": consulted.model,
+        "input_bytes": consulted.input_bytes,
+        "duration_ms": consulted.duration_ms,
     }))
-}
-
-/// `+1h,20turns`.
-fn budget_label(limits: crate::manager::budget::Limits) -> String {
-    format!("+{}", crate::manager::budget::label(limits))
 }
 
 #[cfg(test)]
