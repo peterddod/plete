@@ -584,7 +584,17 @@ const MIGRATIONS: &[&str] = &[
         WHERE task_id IN (SELECT id FROM tasks WHERE kind = 'manager');
     UPDATE tasks SET kind = 'work' WHERE kind = 'manager';
     ",
-    // v17: budget modes. `mode` is a task's own override (NULL: inherit),
+    // v17: the session a task's first start forks (a warm-up's base) and the
+    // directory it ran in. Its own table, like `task_agents`; no row for a
+    // task that starts cold.
+    "
+    CREATE TABLE task_fork_base (
+        task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+        session_id TEXT NOT NULL,
+        dir TEXT NOT NULL
+    );
+    ",
+    // v18: budget modes. `mode` is a task's own override (NULL: inherit),
     // left unconstrained so a bad value is refused where it is used. `base_*`
     // is the limit a human set, which auto growth is bounded by; `consulted`
     // is the threshold a classifier was last asked at; `net_reported` that
@@ -1124,7 +1134,6 @@ mod tests {
     fn a_manager_becomes_a_planner_task() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("index.db");
-        // The index as v15 left it.
         let before = 15;
         {
             let conn = Connection::open(&path).unwrap();
@@ -1913,17 +1922,17 @@ mod tests {
     }
 
     #[test]
-    fn a_v16_index_gains_the_budget_mode_columns_after_a_backup() {
+    fn a_v17_index_gains_the_budget_mode_columns_after_a_backup() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("index.db");
         {
             let conn = Connection::open(&path).unwrap();
             conn.execute_batch(BASELINE).unwrap();
-            for sql in &MIGRATIONS[..16] {
+            for sql in &MIGRATIONS[..17] {
                 conn.execute_batch(sql).unwrap();
             }
             conn.execute_batch(
-                "PRAGMA user_version = 16;
+                "PRAGMA user_version = 17;
                  INSERT INTO tasks (id, slug, name, kind, created_at, last_activity)
                      VALUES ('a', 'assistant', 'assistant', 'assistant', 1, 1);
                  INSERT INTO tasks (id, slug, name, parent_id, created_at, last_activity)
@@ -1936,7 +1945,7 @@ mod tests {
         }
         let db = Database::open(&path).unwrap();
         assert_eq!(db.schema_version().unwrap(), MIGRATIONS.len() as i64);
-        assert_eq!(db.schema_version().unwrap(), 17);
+        assert_eq!(db.schema_version().unwrap(), 18);
 
         let w = db.budget("w").unwrap().unwrap();
         assert_eq!(
@@ -1966,12 +1975,12 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
             .collect();
         assert_eq!(backups.len(), 1, "{backups:?}");
-        assert!(backups[0].starts_with("index-v16-"), "{backups:?}");
+        assert!(backups[0].starts_with("index-v17-"), "{backups:?}");
 
         // Opening again changes nothing and makes no second backup.
         drop(db);
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 17);
+        assert_eq!(db.schema_version().unwrap(), 18);
         assert_eq!(db.budget("w").unwrap().unwrap(), w);
         assert_eq!(
             std::fs::read_dir(dir.path().join("backups"))
