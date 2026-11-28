@@ -26,6 +26,7 @@ use crate::runtime::{self, Admission, Interrupted, Started};
 use crate::status;
 use crate::tasks::{self, NewTask};
 use crate::tmux;
+use crate::warmup;
 use crate::worktrees::now_secs;
 
 /// What `plete task new` was given.
@@ -39,6 +40,8 @@ pub struct NewTaskArgs<'a> {
     pub pr: Option<PrMode>,
     /// `--agent`: the profile it is started as.
     pub agent: Option<&'a str>,
+    /// `--cold`: start without the profile's warm-up.
+    pub cold: bool,
     pub delegation: &'a Delegation,
 }
 
@@ -136,7 +139,7 @@ pub fn new(app: &App, args: &NewTaskArgs) -> Result<()> {
     println!("{}", dir.display());
     cd::request(&dir)?;
     match prompt {
-        Some(prompt) => start_new(app, &created.task, &prompt),
+        Some(prompt) => warmup::gate(app, &created.task, profile.as_ref(), args.cold, &prompt),
         None => Ok(()),
     }
 }
@@ -272,6 +275,10 @@ pub enum StartOutcome {
     /// Held by a paused or stopped manager (`why`, its held refusal): it
     /// starts with the prompt, from its inbox, once resumed.
     Held { why: String },
+    /// Held while the warm-up of `profile` for `scope` is built: it starts
+    /// with its brief, from its inbox, when that ends (a fork of it, or cold
+    /// if the build failed).
+    WarmingUp { profile: String, scope: String },
 }
 
 /// What [`start`] did, and what it warns of.
@@ -302,6 +309,10 @@ impl Start {
             StartOutcome::Held { why } => {
                 format!("not started: {why}; it starts with its brief then")
             }
+            StartOutcome::WarmingUp { profile, scope } => format!(
+                "warming up {profile} for {scope}: the agent starts with its brief when the \
+                 warm-up ends (`plete warmup ls` shows it)"
+            ),
         });
         lines
     }
@@ -955,6 +966,10 @@ pub fn ls(app: &App, archived: bool) -> Result<()> {
             eprintln!("plete: {notice}");
         }
     }
+    // A held task whose warm-up build died starts cold, not never.
+    if let Err(e) = warmup::wait::reap(app) {
+        eprintln!("plete: warning: could not reap a dead warm-up build: {e:#}");
+    }
     let mut list: Vec<(i64, TaskRecord)> = Vec::new();
     for task in app.db.list_tasks(Some(state))? {
         if permissions::lists(app, &caller, &task)? {
@@ -995,6 +1010,11 @@ pub fn ls(app: &App, archived: bool) -> Result<()> {
         };
         if app.db.task_notify_flags(&task.id)?.quiet {
             kind.push_str(" (quiet)");
+        }
+        if app.db.warming_up(&task.id)? {
+            kind.push_str(" (warming up)");
+        } else if let Some(note) = app.db.warmup_note(&task.id)? {
+            kind.push_str(&format!(" ({note})"));
         }
         let name = name.unwrap_or("-");
         println!(
@@ -1785,6 +1805,17 @@ mod tests {
             told(StartOutcome::Queued { live: 8, max: 8 }, &[]),
             "plete: queued (tasks in the tree running: 8/8, [managers] max_live); the agent \
              starts with its brief when one ends\n"
+        );
+        assert_eq!(
+            told(
+                StartOutcome::WarmingUp {
+                    profile: "p".into(),
+                    scope: "r".into()
+                },
+                &[]
+            ),
+            "plete: warming up p for r: the agent starts with its brief when the warm-up ends \
+             (`plete warmup ls` shows it)\n"
         );
         assert_eq!(
             told(

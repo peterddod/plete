@@ -824,6 +824,88 @@ parse) is listed as broken and refused rather than skipped. Profiles are
 never read from a repository, since a profile is trusted instructions and a
 grant. Any agent may list and show them; only you write them.
 
+#### Session warm-up
+
+A profile that must understand a repo or project (its architecture, modules,
+conventions, how to test) spends its first minutes of every task exploring it.
+`[warmup]` runs that exploration once, per repo or project, and starts each
+later task of the profile as a **fork** of the result.
+
+```markdown
++++
+[warmup]
+prompt = "Map this repo: architecture, key modules, conventions, how to test"
+per = "repo"                 # "repo" (the task's first --repo) or "project"; required
+max_turns = 30               # the warm-up's turn limit (default 30)
+timeout = "10m"              # its wall-clock limit (default 10m)
+max_base_tokens = 60000      # a larger base is not forked, see below (default 60000)
+
+[warmup.refresh]             # any trigger that fires rebuilds; each is optional
+every = "1d"                 # "6h", "1d", or a daily time "06:00" (default "1d")
+commits = 20                 # default-branch commits since the base (default 20)
+lines = 500                  # lines changed since the base, added + deleted (default 500)
+paths = ["src/", "docs/"]    # limits commits and lines to these paths (default: the whole repo)
++++
+```
+
+A profile without `[warmup]` is unchanged. Unknown keys, a bad `per` or a bad
+duration make the profile broken, as any other profile error does.
+
+**What a task does.** `plete task new <name> --agent <profile> --prompt …`
+returns at once. With a fresh base the agent starts as a fork of it: plete copies the
+base transcript into the task's session store, picks the fork's session id,
+records it as the task's one session before launch, and a later start resumes
+that fork, never the base. With a stale or missing base the start is **held**
+the way a `[managers] max_live` start is (its brief waits in its inbox and
+`plete task ls` shows `warming up`) while a detached `plete warmup build`
+runs; a task made meanwhile waits on the same build. When it ends, the agent
+starts as a fork. `--cold` skips all of this for one task.
+
+**A base is stale** when any refresh trigger fires (`every = false`, `commits = false` or
+`lines = false` turns that trigger off; all three off means manual refresh
+only), or a file the warm-up read changed on the default branch, or the
+`[warmup]` section (without `[warmup.refresh]`), the model or the harness
+version changed. Only the latest base is kept. The check at `task new` uses
+the default branch as last fetched, so `task new` never waits on the network;
+the build fetches before it builds.
+
+**It never blocks a task.** A warm-up that fails or times out starts the task
+cold, with `warmup failed: <why>` in `plete task ls` and in its report to the
+parent. So does a task with no repo (for `per = "repo"`) or no project (for
+`per = "project"`). If the harness cannot fork, or the base is over
+`max_base_tokens` (or its size is unknown), the task starts cold with the
+warm-up's summary in a `<plete-warmup>` section after its brief; the warm-up
+is still built and kept.
+
+```bash
+plete warmup ls                       # profile, scope, built, commit, size, turns, time, status
+plete warmup show <profile> <scope>   # what the warm-up found (its CONTEXT.md)
+plete warmup refresh <profile> [<scope>]   # rebuild now (you and the assistant only)
+plete warmup clear [<profile> [<scope>]]   # delete; the next task rebuilds (you and the assistant only)
+```
+
+**Cost: the saving is mostly time, not tokens.** A fork resends the whole base
+on every turn. Prompt caching helps only within its TTL and only when the
+prefixes match, and each task's system prompt and hooks differ from the
+base's, so a task pays base-size input on every turn instead of a one-time
+exploration. The size cap and the "dense summary under about 1,500 words"
+instruction exist for this. The warm-up is **not a task**: it takes no
+`max_live` slot, is charged to no task's or parent's budget (a held task's
+time budget starts when its agent starts), and is bounded by its own
+`max_turns` and `timeout`; `plete warmup ls` shows its turns and duration, and
+each build is logged in `actions.log`. At most two warm-ups run at once.
+
+**The warm-up is read-only by permissions, not by its prompt.** It runs
+headless in a detached worktree of the freshly fetched default branch with
+only `Read`, `Grep`, `Glob` and a short list of read-only Bash allowed; the
+profile's `[permissions]`, `mcp`, `env`, and plete's hooks are not applied.
+
+**Accepted limits.** The base's paths point at the warm-up's own worktree, not
+the task's, so a fork's first turn may read an old absolute path (the prompt
+asks for repo-relative paths). A base can describe a branch the task is not
+on. A task with several `--repo`s warms up only its first for `per = "repo"`.
+`plete task send` to a task that is still held starts it cold.
+
 ### The projects tab
 
 The fourth tab groups the active tasks by project: the plete

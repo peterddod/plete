@@ -974,7 +974,7 @@ pub fn ensure_running(
                     warnings: Vec::new(),
                 })
             }
-            StartGate::Held(_) => bail!(
+            StartGate::Held(_) | StartGate::Warming => bail!(
                 "{} is paused: it has used its [review] time or turns; ask for the review again",
                 subject(review)
             ),

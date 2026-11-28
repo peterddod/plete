@@ -594,7 +594,22 @@ const MIGRATIONS: &[&str] = &[
         dir TEXT NOT NULL
     );
     ",
-    // v18: budget modes. `mode` is a task's own override (NULL: inherit),
+    // v18: a task whose start waits on a warm-up build. `build_pid` is the
+    // detached build it waits on (NULL once released); `note` is why it
+    // started cold, if it did. Not `task_start_queue`: a hold is no queued
+    // start and takes no `max_live` slot.
+    "
+    CREATE TABLE task_warmup (
+        task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+        profile TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        build_pid INTEGER,
+        note TEXT,
+        -- when a hold is given up on, whatever the build's pid says
+        due_at INTEGER NOT NULL DEFAULT 0
+    );
+    ",
+    // v19: budget modes. `mode` is a task's own override (NULL: inherit),
     // left unconstrained so a bad value is refused where it is used. `base_*`
     // is the limit a human set, which auto growth is bounded by; `consulted`
     // is the threshold a classifier was last asked at; `net_reported` that
@@ -1922,30 +1937,35 @@ mod tests {
     }
 
     #[test]
-    fn a_v17_index_gains_the_budget_mode_columns_after_a_backup() {
+    fn an_index_before_the_budget_migration_gains_its_columns_after_a_backup() {
+        // The budget columns are this entry of `MIGRATIONS` (its number is
+        // the only place it is written down), and the last.
+        const BUDGET: usize = 19;
+        assert_eq!(MIGRATIONS.len(), BUDGET);
+        let before = BUDGET - 1;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("index.db");
         {
             let conn = Connection::open(&path).unwrap();
             conn.execute_batch(BASELINE).unwrap();
-            for sql in &MIGRATIONS[..17] {
+            for sql in &MIGRATIONS[..before] {
                 conn.execute_batch(sql).unwrap();
             }
-            conn.execute_batch(
-                "PRAGMA user_version = 17;
+            conn.execute_batch(&format!(
+                "PRAGMA user_version = {before};
                  INSERT INTO tasks (id, slug, name, kind, created_at, last_activity)
                      VALUES ('a', 'assistant', 'assistant', 'assistant', 1, 1);
                  INSERT INTO tasks (id, slug, name, parent_id, created_at, last_activity)
                      VALUES ('w', 'w', 'w', 'a', 1, 1), ('u', 'u', 'u', 'a', 1, 1);
                  INSERT INTO task_budgets
                      (task_id, max_secs, max_turns, used_secs, used_turns, warned)
-                     VALUES ('w', 3600, 20, 100, 3, 80), ('u', NULL, NULL, 5, 1, 0);",
-            )
+                     VALUES ('w', 3600, 20, 100, 3, 80), ('u', NULL, NULL, 5, 1, 0);"
+            ))
             .unwrap();
         }
         let db = Database::open(&path).unwrap();
         assert_eq!(db.schema_version().unwrap(), MIGRATIONS.len() as i64);
-        assert_eq!(db.schema_version().unwrap(), 18);
+        assert_eq!(db.schema_version().unwrap(), BUDGET as i64);
 
         let w = db.budget("w").unwrap().unwrap();
         assert_eq!(
@@ -1975,12 +1995,15 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
             .collect();
         assert_eq!(backups.len(), 1, "{backups:?}");
-        assert!(backups[0].starts_with("index-v17-"), "{backups:?}");
+        assert!(
+            backups[0].starts_with(&format!("index-v{before}-")),
+            "{backups:?}"
+        );
 
         // Opening again changes nothing and makes no second backup.
         drop(db);
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 18);
+        assert_eq!(db.schema_version().unwrap(), BUDGET as i64);
         assert_eq!(db.budget("w").unwrap().unwrap(), w);
         assert_eq!(
             std::fs::read_dir(dir.path().join("backups"))
