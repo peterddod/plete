@@ -1271,6 +1271,7 @@ the parent's limit and is held when it pauses. Switching to `on` re-checks every
 limit at once and may pause tasks already over. A review's caps follow
 `[budget] mode` only. Editing it in config.toml takes effect at the next
 charge.
+
 **Auto mode.** `[budget] mode = "auto"` (or `--budget-mode auto` on a task) has
 a classifier decide at 80% and at 100% of a limit, instead of the warning and
 the pause alone. At the crossing the hook that saw it starts one detached
@@ -1288,12 +1289,17 @@ answers one JSON object, `grow` (with `by`), `stop` or `ask`, with a reason.
   below; with less than the least step of room it is a `stop` ("no room
   above"). A task its budget paused is resumed (and what its budget paused
   below it, if within its own limits); one a person paused or stopped is
-  not. Its parent gets `budget grown +1h by auto: <reason> (grow 2 of 3)`.
+  not. A grow must raise every limit that was crossed (asked only for time
+  when it crossed on turns, it is a `stop`: "does not cover the limit that was
+  crossed"), and if the task still cannot run after it (an ancestor a person
+  paused, say) the task stays paused and its parent and the user are told, as
+  for a stop. Its parent gets `budget grown +1h by auto: <reason> (grow 2/3)`.
   The user is told nothing.
 - `stop` pauses the task, by its budget (never stopped: `plete task resume`
   works), and its parent gets `blocked`. `ask` pauses it and its parent gets a
   `question`; answer it by raising the budget and resuming. The user is
-  told for both, as stuck.
+  told for both, as stuck. A grow of a task above it does not resume a task
+  the classifier itself held this way.
 - If the classifier cannot be started, fails, times out or answers nonsense, it
   is `on` for that crossing: the pause stands at 100%, the user is told it
   failed, and at 80% the usual warning is sent late. It is not retried; 100%

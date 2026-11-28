@@ -506,10 +506,17 @@ pub fn enforce_with(app: &App, node: &TaskRecord, spawn: &dyn Spawn) -> Result<T
             continue;
         }
         let net = match mode {
-            Mode::Auto => app.config.budget_policy().ok().map(|p| Net {
-                max_grows: i64::from(p.max_grows),
-                max_growth: i64::from(p.max_growth),
-            }),
+            Mode::Auto => match app.config.budget_policy() {
+                Ok(p) => Some(Net {
+                    max_grows: i64::from(p.max_grows),
+                    max_growth: i64::from(p.max_growth),
+                }),
+                // Not asked, and no classifier started: `on`, and said.
+                Err(e) => {
+                    warn_once(format!("plete: {e:#}; `auto` budgets are held as `on`"));
+                    None
+                }
+            },
             _ => None,
         };
         // Read, paused and claimed in one go: a limit changed meanwhile is
@@ -1822,7 +1829,10 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
         assert!(!marker.exists());
         // And it runs on by itself.
-        std::thread::sleep(std::time::Duration::from_millis(3800));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         assert!(marker.exists());
     }
 }

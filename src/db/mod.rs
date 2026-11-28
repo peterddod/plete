@@ -600,6 +600,12 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE task_budgets ADD COLUMN net_reported INTEGER NOT NULL DEFAULT 0;
     UPDATE task_budgets SET base_secs = max_secs, base_turns = max_turns;
     ",
+    // v18: `held` is set while the budget's pause of a task is the
+    // classifier's own decision (stop or ask), which a later grow above it
+    // does not undo.
+    "
+    ALTER TABLE task_budgets ADD COLUMN held INTEGER NOT NULL DEFAULT 0;
+    ",
 ];
 
 /// A repository in the index. Its trunk is in the store, except for one
@@ -1933,7 +1939,7 @@ mod tests {
         }
         let db = Database::open(&path).unwrap();
         assert_eq!(db.schema_version().unwrap(), MIGRATIONS.len() as i64);
-        assert_eq!(db.schema_version().unwrap(), 17);
+        assert_eq!(db.schema_version().unwrap(), 18);
 
         let w = db.budget("w").unwrap().unwrap();
         assert_eq!(
@@ -1943,6 +1949,7 @@ mod tests {
         assert_eq!((w.base_secs, w.base_turns), (Some(3600), Some(20)));
         assert_eq!((w.mode.as_deref(), w.grows, w.consulted), (None, 0, 0));
         assert_eq!((w.last_decision.as_deref(), w.net_reported), (None, false));
+        assert!(!w.held);
         // Use without a limit has no base.
         let u = db.budget("u").unwrap().unwrap();
         assert_eq!((u.base_secs, u.base_turns), (None, None));
@@ -1957,7 +1964,7 @@ mod tests {
         // Opening again changes nothing and makes no second backup.
         drop(db);
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 17);
+        assert_eq!(db.schema_version().unwrap(), 18);
         assert_eq!(db.budget("w").unwrap().unwrap(), w);
         assert_eq!(
             std::fs::read_dir(dir.path().join("backups"))

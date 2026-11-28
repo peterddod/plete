@@ -1033,7 +1033,8 @@ pub struct BudgetConfig {
 
     /// The classifier's command line, `{model}` substituted (default: the
     /// harness's tool-less one-shot mode; a harness without one needs this).
-    /// It reads the prompt on stdin and prints one JSON object. It runs with plete's own variables (`PLETE_*`, `JEET_*`)
+    /// It reads the prompt on stdin and prints one JSON object. It runs with
+    /// plete's own variables (`PLETE_*`, `JEET_*`)
     /// removed from its environment and nothing else, so its login works.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub classifier_command: Option<String>,

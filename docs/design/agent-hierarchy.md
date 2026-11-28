@@ -599,8 +599,11 @@ net (`max_grows`, `max_growth` over `base_*`), then written by
 `consulted` inside its immediate transaction, so a person's change in between
 wins and the answer is logged `skipped`. A grow resumes a budget-paused task
 through `run::resume` (so `max_live` queueing and held messages apply) and
-what its budget paused below it; `stop` and `ask` pause by the budget, never
-stop, and report `blocked` and `question` to the parent and `stuck` to the
+what its budget paused below it, except a task the classifier itself held
+(`held` on its row, cleared by a resume, a new crossing, a grow or a human
+change); a grow must cover every limit that was crossed, or it is a stop, and
+a grown task that still cannot be resumed stays paused and is reported like
+one; `stop` and `ask` pause by the budget, never stop, and report `blocked` and `question` to the parent and `stuck` to the
 user. The late 80% warning, which writes an inbox, is sent by the classifier's
 process and never inside `enforce`, which may run with the task's inbox
 locked. The row keeps `last_decision` as documented on `BudgetRow`, and the

@@ -342,6 +342,9 @@ pub struct BudgetRow {
     pub last_decision: Option<String>,
     /// Whether the auto-growth limit was told.
     pub net_reported: bool,
+    /// Whether the pause its budget made is the classifier's own decision
+    /// (stop or ask): a grow of an ancestor does not resume such a task.
+    pub held: bool,
 }
 
 /// What [`Database::check_budget`] read and did.
@@ -755,7 +758,8 @@ fn budget_in(conn: &Connection, id: &str) -> Result<Option<BudgetRow>> {
     Ok(conn
         .query_row(
             "SELECT max_secs, max_turns, used_secs, used_turns, warned,
-                    mode, grows, base_secs, base_turns, consulted, last_decision, net_reported
+                    mode, grows, base_secs, base_turns, consulted, last_decision, net_reported,
+                    held
              FROM task_budgets WHERE task_id = ?1",
             params![id],
             |row| {
@@ -772,6 +776,7 @@ fn budget_in(conn: &Connection, id: &str) -> Result<Option<BudgetRow>> {
                     consulted: row.get(9)?,
                     last_decision: row.get(10)?,
                     net_reported: row.get(11)?,
+                    held: row.get(12)?,
                 })
             },
         )
@@ -1870,7 +1875,8 @@ impl Database {
                grows = 0,
                warned = 0,
                consulted = 0,
-               net_reported = 0",
+               net_reported = 0,
+               held = 0",
             params![id, secs, turns],
         )?;
         Ok(())
@@ -1959,8 +1965,9 @@ impl Database {
         }
         let newly = at > row.warned;
         if newly {
+            // A new crossing is a new question: no earlier hold carries over.
             tx.execute(
-                "UPDATE task_budgets SET warned = ?2 WHERE task_id = ?1",
+                "UPDATE task_budgets SET warned = ?2, held = 0 WHERE task_id = ?1",
                 params![id, at],
             )?;
         }
@@ -2023,7 +2030,7 @@ impl Database {
         }
         tx.execute(
             "UPDATE task_budgets SET max_secs = ?2, max_turns = ?3, grows = grows + 1,
-               warned = 0, consulted = 0, last_decision = ?4 WHERE task_id = ?1",
+               warned = 0, consulted = 0, held = 0, last_decision = ?4 WHERE task_id = ?1",
             params![id, to.0, to.1, last_decision],
         )?;
         tx.commit()?;
@@ -2041,6 +2048,39 @@ impl Database {
                 params![id, secs, turns, grows],
             )
             .unwrap();
+    }
+
+    /// Pause `id` by its budget as the classifier's decision (stop or ask)
+    /// at `level`, if the row is still as it `saw` it: the check and the
+    /// pause in one write lock, so a human's change, or a switch to `off`
+    /// (which tells everything over), in the meantime leaves everything as
+    /// it is and this false. A task a person paused or stopped keeps that;
+    /// only the hold and the decision are recorded.
+    pub fn hold_budget(
+        &self,
+        id: &str,
+        saw: &BudgetRow,
+        level: u8,
+        last_decision: &str,
+    ) -> Result<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(row) = budget_in(&tx, id)? else {
+            return Ok(false);
+        };
+        if (row.max_secs, row.max_turns, row.grows) != (saw.max_secs, saw.max_turns, saw.grows)
+            || row.warned != level
+            || row.consulted != level
+        {
+            return Ok(false);
+        }
+        set_run_state_in(&tx, id, RunState::Paused, Some(&Setter::Budget))?;
+        tx.execute(
+            "UPDATE task_budgets SET held = 1, last_decision = ?2 WHERE task_id = ?1",
+            params![id, last_decision],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Record what the classifier last decided about `id`'s budget, as JSON
@@ -2118,6 +2158,10 @@ impl Database {
         tx.execute(
             "UPDATE tasks SET run_state = ?2, run_state_by = NULL WHERE id = ?1",
             params![id, RunState::Run.as_str()],
+        )?;
+        tx.execute(
+            "UPDATE task_budgets SET held = 0 WHERE task_id = ?1",
+            params![id],
         )?;
         tx.commit()?;
         Ok(true)
