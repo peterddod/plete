@@ -540,6 +540,8 @@ pub enum StartGate {
     Queue { live: u32, max: u32, fresh: bool },
     /// This task, itself or above it, holds it: nothing starts.
     Held(TaskRecord),
+    /// It waits on a warm-up build: it starts when that ends.
+    Warming,
 }
 
 /// Whether `task`'s agent may start now (M22), under the start lock: not
@@ -551,6 +553,9 @@ pub fn admit_start(app: &App, task: &TaskRecord) -> Result<StartGate> {
     let guard = start_lock(app)?;
     if let Some((holder, _)) = hold(app, task)? {
         return Ok(StartGate::Held(holder));
+    }
+    if app.db.warming_up(&task.id)? {
+        return Ok(StartGate::Warming);
     }
     match full(app, task)? {
         Some((live, max)) => {
@@ -724,6 +729,10 @@ pub fn report_queued(app: &App, task: &TaskRecord, live: u32, max: u32, since: i
 /// status line, not stderr).
 pub fn drain(app: &App) -> Result<Vec<String>> {
     let mut warnings = Vec::new();
+    // Tasks held for a warm-up whose build died start (cold) with what queued.
+    if let Err(e) = crate::warmup::wait::reap(app) {
+        warnings.push(format!("could not reap a dead warm-up build: {e:#}"));
+    }
     if !tmux::may_start_session() {
         return Ok(warnings);
     }
@@ -755,7 +764,8 @@ pub fn drain(app: &App) -> Result<Vec<String>> {
             continue;
         }
         if let Some((live, max)) = full {
-            if hold(app, &task)?.is_none() {
+            // One held, or waiting on a warm-up, takes no slot: nothing to tell.
+            if hold(app, &task)?.is_none() && !app.db.warming_up(&task.id)? {
                 tell_queued(app, &task, live, max, &mut warnings)?;
             }
             continue;
@@ -763,7 +773,7 @@ pub fn drain(app: &App) -> Result<Vec<String>> {
         let inbox = Inbox::lock(&dir)?;
         let guard = match admit_start(app, &task)? {
             StartGate::Go(guard) => guard,
-            StartGate::Held(_) => continue,
+            StartGate::Held(_) | StartGate::Warming => continue,
             StartGate::Queue { live, max, .. } => {
                 full = Some((live, max));
                 tell_queued(app, &task, live, max, &mut warnings)?;
@@ -825,7 +835,7 @@ fn drain_reviews(app: &App, warnings: &mut Vec<String>) -> Result<()> {
         let inbox = Inbox::lock(&dir)?;
         let guard = match admit_review(app, &review)? {
             StartGate::Go(guard) => guard,
-            StartGate::Held(_) => continue,
+            StartGate::Held(_) | StartGate::Warming => continue,
             StartGate::Queue { live, max, .. } => {
                 full = Some((live, max));
                 tell_review_queued(app, &review, live, max, warnings);
@@ -1593,6 +1603,32 @@ mod tests {
             .map(|t| t.slug)
             .collect();
         assert_eq!(queued, ["w1"]);
+    }
+
+    #[test]
+    fn a_task_held_for_a_warmup_is_not_admitted_and_takes_no_slot() {
+        let (_dir, app) = lab();
+        let w1 = get(&app, "w1");
+        std::fs::create_dir_all(tasks::task_dir(&app, &w1)).unwrap();
+        app.db
+            .hold_warmup("w1", "p", "r", i64::from(std::process::id()), i64::MAX)
+            .unwrap();
+        // Not admitted by any start path, and not queued: a hold is no queued
+        // start. (A full tree needs live tmux panes, so that is not tried.)
+        assert!(matches!(
+            admit_start(&app, &w1).unwrap(),
+            StartGate::Warming
+        ));
+        assert!(app.db.queued_starts().unwrap().is_empty());
+        assert!(!live_set(&app).unwrap().contains("w1"));
+        // A start queued meanwhile (a message to it) waits, and stays queued.
+        app.db.queue_start("w1", 1).unwrap();
+        drain(&app).unwrap();
+        assert_eq!(app.db.queued_starts().unwrap().len(), 1);
+        assert!(app.db.warming_up("w1").unwrap());
+        // Released, the same start is admitted as any other.
+        app.db.release_warmup("w1", None).unwrap();
+        assert!(matches!(admit_start(&app, &w1).unwrap(), StartGate::Go(_)));
     }
 
     /// Run `walk` on the index at `home` in a thread of its own while a

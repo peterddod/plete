@@ -1,21 +1,21 @@
 //! Session warm-up cache for agent profiles: a profile's `[warmup]` section,
 //! where a warm-up is kept, when it is stale, how one is built, and
-//! `plete warmup`. A task does not use one yet.
-
-// Used by `task new`, which follows.
-#![allow(dead_code)]
+//! `plete warmup`, and what `plete task new` does with them.
 
 pub mod argv;
 pub mod build;
 pub mod cache;
 pub mod config;
 pub mod fresh;
+pub mod gate;
 pub mod git;
 pub mod lock;
+pub mod wait;
 
 use std::path::{Path, PathBuf};
 
 pub use config::{check, Config};
+pub use gate::gate;
 
 pub use crate::worktrees::now_secs;
 

@@ -594,6 +594,21 @@ const MIGRATIONS: &[&str] = &[
         dir TEXT NOT NULL
     );
     ",
+    // v18: a task whose start waits on a warm-up build. `build_pid` is the
+    // detached build it waits on (NULL once released); `note` is why it
+    // started cold, if it did. Not `task_start_queue`: a hold is no queued
+    // start and takes no `max_live` slot.
+    "
+    CREATE TABLE task_warmup (
+        task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+        profile TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        build_pid INTEGER,
+        note TEXT,
+        -- when a hold is given up on, whatever the build's pid says
+        due_at INTEGER NOT NULL DEFAULT 0
+    );
+    ",
 ];
 
 /// A repository in the index. Its trunk is in the store, except for one

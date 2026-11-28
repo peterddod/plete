@@ -282,6 +282,9 @@ fn run(command: Option<Commands>, wake: Option<waiter::WakeEnv>) -> Result<()> {
                 WarmupCommands::Clear { profile, scope } => {
                     commands::warmup::clear(&app, profile.as_deref(), scope.as_deref())?
                 }
+                WarmupCommands::Build { profile, scope } => {
+                    commands::warmup::build(&app, &profile, &scope)?
+                }
             }
         }
         Commands::Todo { command } => {
@@ -428,6 +431,7 @@ fn run(command: Option<Commands>, wake: Option<waiter::WakeEnv>) -> Result<()> {
                     prompt,
                     pr,
                     agent,
+                    cold,
                     delegation,
                 } => commands::task::new(
                     &app,
@@ -439,6 +443,7 @@ fn run(command: Option<Commands>, wake: Option<waiter::WakeEnv>) -> Result<()> {
                         prompt: prompt.as_deref(),
                         pr,
                         agent: agent.as_deref(),
+                        cold,
                         delegation: &delegation,
                     },
                 )?,

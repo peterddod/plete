@@ -1455,7 +1455,10 @@ fn node_only(command: Option<&Commands>) -> Option<&'static str> {
     match command? {
         Commands::Todo { .. } => Some("keep the assistant's todo list"),
         // They spend a headless session or delete what others share; its
-        // parent decides.
+        // parent decides. Not `build`, which is internal: `task new` launches
+        // it, and who it is judged to be by process ancestry is not reliable
+        // once `task new` returns (it is anchored to the task's agent while
+        // that runs, and to no one after), so it must not depend on it.
         Commands::Warmup {
             command: Some(WarmupCommands::Refresh { .. } | WarmupCommands::Clear { .. }),
         } => Some("rebuild or delete a warm-up"),
@@ -2133,6 +2136,7 @@ mod tests {
             &["warmup", "show", "p", "s"],
             &["warmup", "refresh", "p"],
             &["warmup", "clear"],
+            &["warmup", "build", "p", "s"],
         ] {
             assert_eq!(gate_of(args), Gate::Free, "{args:?}");
         }
@@ -2145,6 +2149,8 @@ mod tests {
         };
         assert_eq!(only_root(&["warmup", "ls"]), None);
         assert_eq!(only_root(&["warmup", "show", "p", "s"]), None);
+        // The build `task new` launches may run anchored to the task that made it.
+        assert_eq!(only_root(&["warmup", "build", "p", "s"]), None);
         for args in [&["warmup", "refresh", "p"][..], &["warmup", "clear"]] {
             assert_eq!(only_root(args), Some("rebuild or delete a warm-up"));
         }
@@ -3220,6 +3226,7 @@ mod tests {
             (&["warmup", "show", "p", "s"], true),
             (&["warmup", "refresh", "p"], true),
             (&["warmup", "clear"], true),
+            (&["warmup", "build", "p", "s"], true),
             (&["todo"], true),
             (&["todo", "ls"], true),
             (&["todo", "add", "x"], true),

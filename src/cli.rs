@@ -470,6 +470,9 @@ pub enum TaskCommands {
         /// defaults
         #[arg(long, value_name = "PROFILE")]
         agent: Option<String>,
+        /// Start the agent cold: skip the profile's `[warmup]` for this task
+        #[arg(long, requires = "agent")]
+        cold: bool,
         #[command(flatten)]
         delegation: Box<Delegation>,
     },
@@ -833,6 +836,11 @@ turn instead of a one-time exploration. The warm-up is not a task: it takes no \
         #[arg(add = ArgValueCandidates::new(warmup_scope_candidates))]
         scope: Option<String>,
     },
+
+    /// Build one warm-up, then start the tasks held for it: what `task new`
+    /// launches, detached
+    #[command(hide = true)]
+    Build { profile: String, scope: String },
 }
 
 /// `plete agents`.
