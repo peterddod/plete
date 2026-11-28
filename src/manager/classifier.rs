@@ -839,21 +839,28 @@ pub fn plus_label(limits: Limits) -> String {
     }
 }
 
-/// `text` on one line with no control characters, cut to `max` characters:
-/// what a task or a failing program wrote must not break a report, a
-/// notification or the log's lines.
+/// Whether `c` draws nothing and can only mislead a reader: a Unicode format
+/// character (category Cf: bidi controls, zero-width marks, soft hyphen,
+/// invisible operators, tags) or the combining grapheme joiner.
+fn invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00AD}' | '\u{034F}' | '\u{0600}'..='\u{0605}' | '\u{061C}' | '\u{06DD}'
+        | '\u{070F}' | '\u{08E2}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
+        | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'
+        | '\u{FFF9}'..='\u{FFFB}' | '\u{110BD}' | '\u{110CD}' | '\u{13430}'..='\u{1343F}'
+        | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}' | '\u{E0001}'
+        | '\u{E0020}'..='\u{E007F}')
+}
+
+/// `text` on one line with no control or invisible characters, cut to `max`
+/// characters: what a task or a failing program wrote must not break a
+/// report, a notification or the log's lines.
 pub fn plain(text: &str, max: usize) -> String {
     let flat: String = text
         .chars()
         .filter_map(|c| match c {
             c if c.is_whitespace() => Some(' '),
-            c if c.is_control() => None,
-            // Invisible: bidi overrides and isolates, zero-width marks.
-            '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{061C}'
-            | '\u{FEFF}' => None,
+            c if c.is_control() || invisible(c) => None,
             c => Some(c),
         })
         .collect();
@@ -1044,7 +1051,7 @@ fn apply_to(
     // The race guard: a human's change, or another check, since the
     // crossing was claimed.
     if !still(app, task, level, row)? || budget::mode_or_on(app, task) != budget::Mode::Auto {
-        skip(
+        skip_stale(
             app,
             task,
             level,
@@ -1067,6 +1074,16 @@ fn apply_to(
             true,
             seen,
         ),
+    }
+}
+
+/// [`skip`] an answer that came too late. If what made it stale was the mode
+/// going to `on`, nobody has been told what `on` would have told them (a 100%
+/// pause is silent otherwise): say it now.
+fn skip_stale(app: &App, task: &TaskRecord, level: u8, why: &str, seen: &Seen) {
+    skip(app, task, level, why, seen);
+    if budget::mode_or_on(app, task) == budget::Mode::On {
+        as_on(app, task, level, "the budget mode changed");
     }
 }
 
@@ -1158,7 +1175,7 @@ fn hold(
             .db
             .hold_budget(&task.id, row, level, &record.last_decision(), held)?
     {
-        skip(
+        skip_stale(
             app,
             task,
             level,
@@ -1333,7 +1350,7 @@ fn grow(
             &record.last_decision(),
         )?
     {
-        skip(
+        skip_stale(
             app,
             task,
             level,
@@ -1437,7 +1454,7 @@ fn net_held(
         REASON_MAX,
     );
     if budget::mode_or_on(app, task) != budget::Mode::Auto || !still(app, task, level, row)? {
-        skip(
+        skip_stale(
             app,
             task,
             level,
@@ -3335,7 +3352,16 @@ mod tests {
             .starts_with("safety net held"));
         // Paused as `on` leaves it, and the user told once.
         assert_eq!(get(&app, "m").run_state, RunState::Paused);
-        assert_eq!(crate::notify::queued(&app.home).len(), 2);
+        // One `stuck` per apply, and the test applies the one claim twice:
+        // both say the net held and it is paused as under `on`.
+        let told = crate::notify::queued(&app.home);
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert!(
+            told.iter().all(|n| n.why == crate::notify::Why::Stuck
+                && n.body
+                    .contains("auto-growth limit reached; paused as in on mode")),
+            "{told:?}"
+        );
     }
 
     #[test]
@@ -3549,5 +3575,90 @@ mod tests {
         let wild = "a\u{202E}b\u{2066}c\u{200B}d\u{FEFF}e\u{200F}f\u{061C}g";
         assert_eq!(plain(wild, 300), "abcdefg");
         assert_eq!(plain("x\u{2028}y\u{85}z", 300), "x y z");
+    }
+    #[test]
+    fn clearing_an_override_under_an_auto_ancestor_keeps_what_was_asked() {
+        let (_dir, app) = lab();
+        crossed(&app, 2900);
+        // `w` has its own `auto`, under `m`, which is `auto` too.
+        app.db.set_budget_max("w", Some(7200), None).unwrap();
+        app.db.set_budget_mode("w", Some("auto")).unwrap();
+        app.db.charge("w", 6000, 0).unwrap();
+        assert_eq!(cross(&app, "w").consult, Some(80));
+        // Clearing it leaves `auto` in force, from `m`: the claim stands.
+        app.db.set_budget_mode("w", None).unwrap();
+        assert_eq!(app.db.budget("w").unwrap().unwrap().consulted, 80);
+        // Leaving `auto` for real drops it, in the row and what inherits it.
+        app.db.set_budget_mode("m", Some("on")).unwrap();
+        assert_eq!(app.db.budget("m").unwrap().unwrap().consulted, 0);
+        assert_eq!(app.db.budget("w").unwrap().unwrap().consulted, 0);
+    }
+
+    #[test]
+    fn an_answer_that_lands_after_the_mode_went_to_on_is_stale_but_the_task_is_told() {
+        let (dir, mut app) = lab();
+        crossed(&app, 3600);
+        assert_eq!(get(&app, "m").run_state, RunState::Paused);
+        app.db.set_budget_mode("m", Some("on")).unwrap();
+        says(
+            &mut app,
+            dir.path(),
+            r#"{"decision":"grow","by":"+30m","reason":"r"}"#,
+        );
+        apply(&app, &get(&app, "m"), 100).unwrap();
+        // Nothing applied...
+        let row = app.db.budget("m").unwrap().unwrap();
+        assert_eq!((row.max_secs, row.grows), (Some(3600), 0));
+        assert_eq!(only_line(&app, "m")["outcome"], "skipped");
+        // ...but the 100% pause is not left unsaid.
+        let told = crate::notify::queued(&app.home);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(
+            told[0].body.contains("paused as in on mode"),
+            "{}",
+            told[0].body
+        );
+
+        // To `off`, nothing is told: budgets are not enforced at all.
+        let (dir, mut app) = lab();
+        crossed(&app, 3600);
+        app.db.set_budget_mode("m", Some("off")).unwrap();
+        says(
+            &mut app,
+            dir.path(),
+            r#"{"decision":"grow","by":"+30m","reason":"r"}"#,
+        );
+        apply(&app, &get(&app, "m"), 100).unwrap();
+        assert!(crate::notify::queued(&app.home).is_empty());
+    }
+
+    #[test]
+    fn every_unicode_format_character_is_stripped_from_what_is_shown() {
+        let wild =
+            "a\u{00AD}b\u{034F}c\u{2060}d\u{2064}e\u{180E}f\u{E0041}g\u{E007F}h\u{206A}i\u{FFF9}j";
+        assert_eq!(plain(wild, 300), "abcdefghij");
+        // Not the ordinary: accents, CJK, emoji and the zero-width joiner's
+        // neighbours stay.
+        assert_eq!(plain("é 日本 ok", 300), "é 日本 ok");
+    }
+
+    #[test]
+    fn a_pause_by_the_assistant_or_a_node_is_theirs_too() {
+        for setter in [Setter::Root, Setter::Node("w".to_string())] {
+            let (_dir, app) = lab();
+            let level = crossed(&app, 2900);
+            app.db
+                .set_run_state("m", RunState::Paused, Some(&setter))
+                .unwrap();
+            let saw = app.db.budget("m").unwrap().unwrap();
+            assert!(!app.db.hold_budget("m", &saw, level, "{}", true).unwrap());
+            let m = get(&app, "m");
+            assert_eq!(
+                (m.run_state, m.run_state_by),
+                (RunState::Paused, Some(setter))
+            );
+            assert!(!app.db.budget("m").unwrap().unwrap().held);
+            assert!(app.db.budget("m").unwrap().unwrap().last_decision.is_none());
+        }
     }
 }

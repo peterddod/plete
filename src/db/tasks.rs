@@ -1916,34 +1916,44 @@ impl Database {
     /// inherits. A task with no budget row gets one with no limits. What was
     /// told is left as it is: see [`Database::restart_told`].
     ///
-    /// A change of the stored mode away from `auto` also drops what a
-    /// classifier was asked (`consulted`) in the row and in the rows that
-    /// inherit it, so an answer for `auto`, still on its way, is stale when
-    /// it lands.
+    /// A change that takes the task, and so the rows that inherit it, away
+    /// from `auto` also drops what a classifier was asked (`consulted`) in
+    /// them, so an answer for `auto`, still on its way, is stale when it
+    /// lands. Away is judged on the mode in force (the nearest override up
+    /// the tree) before and after, in one transaction: clearing an override
+    /// under an ancestor that is `auto` leaves it `auto`.
     pub fn set_budget_mode(&self, id: &str, mode: Option<&str>) -> Result<()> {
-        let conn = self.conn();
-        let was: Option<String> = conn
-            .query_row(
-                "SELECT mode FROM task_budgets WHERE task_id = ?1",
-                params![id],
-                |row| row.get(0),
-            )
-            .optional()?
-            .flatten();
-        conn.execute(
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let in_force = |tx: &Connection| -> Result<Option<String>> {
+            Ok(tx
+                .query_row(
+                    "WITH RECURSIVE up(id, depth) AS (
+                         SELECT ?1, 0
+                         UNION
+                         SELECT t.parent_id, up.depth + 1 FROM tasks t JOIN up ON t.id = up.id
+                         WHERE t.parent_id IS NOT NULL AND up.depth < ?2
+                     )
+                     SELECT b.mode FROM up JOIN task_budgets b ON b.task_id = up.id
+                     WHERE b.mode IS NOT NULL ORDER BY up.depth LIMIT 1",
+                    params![id, MAX_HOPS],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        };
+        let before = in_force(&tx)?;
+        tx.execute(
             "INSERT INTO task_budgets (task_id, mode) VALUES (?1, ?2)
              ON CONFLICT(task_id) DO UPDATE SET mode = excluded.mode",
             params![id, mode],
         )?;
-        // Away from `auto` (or, for a row that inherited, to a mode of its
-        // own that is not): an answer for it is stale.
-        let away = match (was.as_deref(), mode) {
-            (Some("auto"), new) => new != Some("auto"),
-            (None, Some(new)) => new != "auto",
-            _ => false,
-        };
+        let after = in_force(&tx)?;
+        // No override anywhere is the global mode, which is not in the index:
+        // a row set to a mode of its own that is not `auto` is away from it.
+        let was_auto = before.as_deref() == Some("auto") || before.is_none();
+        let away = was_auto && after.as_deref() != Some("auto") && after != before;
         if away {
-            conn.execute(
+            tx.execute(
                 "WITH RECURSIVE sub(id, depth) AS (
                      SELECT ?1, 0
                      UNION
@@ -1956,6 +1966,7 @@ impl Database {
                 params![id, MAX_HOPS],
             )?;
         }
+        tx.commit()?;
         Ok(())
     }
 
