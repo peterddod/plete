@@ -639,6 +639,8 @@ impl Database {
             used,
             level: at,
             newly,
+            consult: None,
+            net_hit: false,
         }))
     }
 

@@ -50,6 +50,11 @@ path print only that on stdout; plete says everything else on stderr.
   raises or sets what it may spend. Both stay within what you have.
 - `plete task pause|resume|stop <task>` holds a task and everything
   below it, lets it run again, or ends its agents.
+- Budget modes: under `off` a task's limits are recorded and inert. Under
+  `auto`, a classifier decides when a task crosses 80% or 100% of a limit: do
+  not raise the budget yourself while one is pending (`plete task budget <task>`
+  shows the last decision), and a `question` from it asks you to raise the
+  budget and resume the task, or to leave it paused.
 
 What each needs is in `You may` in `BRIEF.md`. A refused command says why;
 report `blocked` or `question` rather than look for a way around it.

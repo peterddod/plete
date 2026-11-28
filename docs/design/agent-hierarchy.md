@@ -573,7 +573,7 @@ own remaining budget, or stop it. (`plete manager budget` works on any
 descendant, workers included.)
 
 **Budget modes (as built).** A mode is `on` (as above), `off`, or `auto`
-(not yet built). It is `[budget] mode` unless a task has its own, which its
+(below). It is `[budget] mode` unless a task has its own, which its
 subtree inherits (`task new --budget-mode`, profile `budget_mode`, `task budget
 --mode`; a node may not set its own or an ancestor's). A row is held to its
 owner's mode. Under `off` the row is inert: usage is still charged, but nothing
@@ -582,6 +582,32 @@ it, so a limit above is not a bound and a child's budget is not refused or cut;
 `check_resume` and the resume write skip it, so a task paused while `on` can be
 resumed; and `[review]` caps are off when `[budget] mode` is. Switching to `on`
 re-checks every row at once.
+
+**Auto (as built).** `enforce_with` is the whole of the hook's part: the check
+that crosses 80 or 100 (one immediate transaction, which also pauses at 100)
+claims `consulted` as it claims `warned`, so exactly one caller gets
+`consult`, and it starts one detached `plete budget classify <id> --level N
+--apply` (the drain's spawn: no task identity, the home passed on, output in
+`classifier.log`) and returns. A spawn error is logged and is `on`. The
+classifier is not a task: it takes no slot, has no budget and no pane. It runs
+a tool-less one-shot command in an empty directory (`manager::classifier`),
+bounded input (a fenced bundle of about 24 KB) and a strict one-object answer,
+and `apply` does what it says: `grow` is clamped to the least step, doubling,
+the room above (`budget::room_for`, as a person's `+` is cut) and the safety
+net (`max_grows`, `max_growth` over `base_*`), then written by
+`grow_budget`, a compare-and-set on the limits, `grows`, `warned` and
+`consulted` inside its immediate transaction, so a person's change in between
+wins and the answer is logged `skipped`. A grow resumes a budget-paused task
+through `run::resume` (so `max_live` queueing and held messages apply) and
+what its budget paused below it, except a task the classifier itself held
+(`held` on its row, cleared by a resume, a new crossing, a grow or a human
+change); a grow must cover every limit that was crossed, or it is a stop, and
+a grown task that still cannot be resumed stays paused and is reported like
+one; `stop` and `ask` pause by the budget, never stop, and report `blocked` and `question` to the parent and `stuck` to the
+user. The late 80% warning, which writes an inbox, is sent by the classifier's
+process and never inside `enforce`, which may run with the task's inbox
+locked. The row keeps `last_decision` as documented on `BudgetRow`, and the
+rest goes to `actions.log` as `budget.classify`.
 
 **Phase 2 (as built).** Time is busy time only, while the agent runs or
 waits on a prompt (P19), not while its pane is merely alive: an idle

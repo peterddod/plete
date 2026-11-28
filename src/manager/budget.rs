@@ -3,11 +3,11 @@
 //! is `+` or `=` before them (`+1h`, `=2h,40turns`). Cost budgets wait on
 //! #26.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 
 use crate::context::App;
 use crate::db::reviews::ReviewRecord;
-use crate::db::tasks::{BudgetRow, RunState, TaskRecord};
+use crate::db::tasks::{BudgetRow, Net, RunState, TaskRecord};
 use crate::link::Link;
 use crate::messages::{Inbox, Sender};
 use crate::notify::scope;
@@ -304,6 +304,26 @@ pub fn cap(
     if mode_or_on(app, target) == Mode::Off {
         return Ok(want);
     }
+    let room = room_above(app, target, by)?;
+    let fits = |had: Option<i64>, want: Option<i64>, room: Option<i64>| match (had, want, room) {
+        (Some(had), Some(want), _) if want <= had => true,
+        (_, Some(want), Some(room)) => want <= room,
+        _ => true,
+    };
+    if !fits(had.secs, want.secs, room.secs) || !fits(had.turns, want.turns, room.turns) {
+        bail!(
+            "{} is more than {} may have: {}, what it has used and what is left above it",
+            label(want),
+            super::label(target),
+            room_label(room)
+        );
+    }
+    Ok(want)
+}
+
+/// What `target`'s limits may come to, set by `by`: what it has used and
+/// what is left above it, per unit; `None` where nothing above limits it.
+fn room_above(app: &App, target: &TaskRecord, by: &Caller) -> Result<Limits> {
     let parent = match &target.parent_id {
         Some(id) => app.db.get_task(id)?,
         None => None,
@@ -319,24 +339,25 @@ pub fn cap(
     }
     // What it has used, and what is left above it.
     let (secs, turns) = app.db.subtree_used(&target.id)?;
-    let room = Limits {
+    Ok(Limits {
         secs: left.secs.map(|left| left.saturating_add(secs)),
         turns: left.turns.map(|left| left.saturating_add(turns)),
+    })
+}
+
+/// `want` as an increase to `had` that `target` may be given, as a human's
+/// `+` would be: not refused but reduced to the room above it (per unit, in
+/// a unit it has a limit in; possibly 0).
+pub fn room_for(app: &App, target: &TaskRecord, had: Limits, want: Limits) -> Result<Limits> {
+    let room = room_above(app, target, &Caller::Root)?;
+    let unit = |had: Option<i64>, want: Option<i64>, room: Option<i64>| match (want, room) {
+        (Some(want), Some(room)) => Some(want.min((room - had.unwrap_or(0)).max(0))),
+        (want, _) => want,
     };
-    let fits = |had: Option<i64>, want: Option<i64>, room: Option<i64>| match (had, want, room) {
-        (Some(had), Some(want), _) if want <= had => true,
-        (_, Some(want), Some(room)) => want <= room,
-        _ => true,
-    };
-    if !fits(had.secs, want.secs, room.secs) || !fits(had.turns, want.turns, room.turns) {
-        bail!(
-            "{} is more than {} may have: {}, what it has used and what is left above it",
-            label(want),
-            super::label(target),
-            room_label(room)
-        );
-    }
-    Ok(want)
+    Ok(Limits {
+        secs: unit(had.secs, want.secs, room.secs),
+        turns: unit(had.turns, want.turns, room.turns),
+    })
 }
 
 /// `room` as limits `--budget` takes back: time down to whole minutes,
@@ -385,35 +406,153 @@ pub enum Threshold {
 /// paused, and reported, is not reported again when one above follows).
 /// Otherwise `Warn80` when an 80% was newly crossed, else `None`.
 pub fn enforce(app: &App, node: &TaskRecord) -> Result<Threshold> {
+    enforce_with(app, node, &Detached)
+}
+
+/// How a crossing under `auto` gets its classifier started.
+pub trait Spawn {
+    /// Start the classifier for `task` crossing `level`, and return: it
+    /// never waits for it.
+    fn classify(&self, app: &App, task: &TaskRecord, level: u8) -> Result<()>;
+}
+
+/// The real thing: a detached `plete budget classify`.
+pub struct Detached;
+
+impl Spawn for Detached {
+    fn classify(&self, app: &App, task: &TaskRecord, level: u8) -> Result<()> {
+        spawn_classifier(app, task, level)
+    }
+}
+
+/// Where the detached classifier's own output goes, in the home.
+const CLASSIFIER_LOG: &str = "classifier.log";
+
+/// Start the classifier for `task` crossing `level`, detached, as
+/// [`crate::status`] starts a drain: a hook has seconds to run. The test
+/// binary is no plete, so a test that enforces starts none.
+fn spawn_classifier(app: &App, task: &TaskRecord, level: u8) -> Result<()> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    spawn_classifier_with(app, task, level, &crate::paths::plete_exe()?)
+}
+
+/// [`spawn_classifier`] with the plete binary `exe`, spawned and let go.
+pub fn spawn_classifier_with(
+    app: &App,
+    task: &TaskRecord,
+    level: u8,
+    exe: &std::path::Path,
+) -> Result<()> {
+    classify_command(app, task, level, exe)?
+        .spawn()
+        .context("start plete budget classify")?;
+    Ok(())
+}
+
+/// The command that runs the classifier for `task` crossing `level`,
+/// unspawned: detached from this process's group, with no task's identity
+/// and the home passed on explicitly, its output in the home's log.
+pub fn classify_command(
+    app: &App,
+    task: &TaskRecord,
+    level: u8,
+    exe: &std::path::Path,
+) -> Result<std::process::Command> {
+    use std::process::{Command, Stdio};
+    let log = app.home.join(CLASSIFIER_LOG);
+    let out = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log)
+        .with_context(|| format!("open {}", log.display()))?;
+    let mut cmd = Command::new("nohup");
+    crate::env::set_home(&mut cmd, &app.home, app.new_home.as_deref());
+    crate::env::remove_both(&mut cmd, crate::permissions::ASSISTANT_ENV);
+    crate::env::remove_both(&mut cmd, tasks::TASK_ID_ENV);
+    cmd.arg(exe)
+        .args([
+            "budget",
+            "classify",
+            &task.id,
+            "--level",
+            &level.to_string(),
+        ])
+        .arg("--apply")
+        .current_dir(&app.home)
+        .stdin(Stdio::null())
+        .stdout(out.try_clone()?)
+        .stderr(out);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    Ok(cmd)
+}
+
+/// [`enforce`], starting a classifier for a crossing under `auto` with
+/// `spawn`. The hook path only starts it: everything the classifier's
+/// answer leads to, a late warning included, is done by that process.
+pub fn enforce_with(app: &App, node: &TaskRecord, spawn: &dyn Spawn) -> Result<Threshold> {
     let held_before = super::run::hold(app, node)?.is_some();
     let mut crossed = Threshold::None;
     for task in &counted_toward(app, node)? {
         // A row is held to its owner's mode: `off` is inert, though what
         // the node used is still charged to it.
-        if mode_or_on(app, task) == Mode::Off {
+        let mode = mode_or_on(app, task);
+        if mode == Mode::Off {
             continue;
         }
+        let net = match mode {
+            Mode::Auto => match app.config.budget_policy() {
+                Ok(p) => Some(Net {
+                    max_grows: i64::from(p.max_grows),
+                    max_growth: i64::from(p.max_growth),
+                }),
+                // Not asked, and no classifier started: `on`, and said.
+                Err(e) => {
+                    warn_once(format!("plete: {e:#}; `auto` budgets are held as `on`"));
+                    None
+                }
+            },
+            _ => None,
+        };
         // Read, paused and claimed in one go: a limit changed meanwhile is
-        // checked as it now is, and only one of two checks at once tells.
-        let check = app
-            .db
-            .check_budget(&task.id, |row, used| match percent(row, used) {
+        // checked as it now is, and only one of two checks at once tells,
+        // or asks the classifier.
+        let check = app.db.check_budget(
+            &task.id,
+            |row, used| match percent(row, used) {
                 Some(pct) if pct >= 100 => 100,
                 Some(pct) if pct >= 80 => 80,
                 _ => 0,
-            })?;
+            },
+            net,
+        )?;
         let Some(check) = check.filter(|c| c.newly) else {
             continue;
         };
         let (row, used) = (&check.row, check.used);
-        if check.level >= 100 && !stopped(app, task)? {
-            tell_stuck(
+        // Asked, the classifier says what the user is told. If it cannot be
+        // started, this is `on`.
+        let mut asked = false;
+        if let Some(level) = check.consult {
+            match spawn.classify(app, task, level) {
+                Ok(()) => asked = true,
+                Err(e) => super::classifier::spawn_failed(app, task, level, &format!("{e:#}")),
+            }
+        }
+        if check.net_hit {
+            tell_parent(app, task, AUTO_LIMIT);
+        }
+        if check.level >= 100 && !asked && !stopped(app, task)? {
+            tell_task_stuck(
                 app,
-                scope::Origin::task(app, task),
-                &super::label(task),
-                &super::tree_path(app, task)?,
-                Link::Task(task.slug.clone()),
-                &usage(row, used),
+                task,
+                "budget used up",
+                format!("budget used up ({}); paused", usage(row, used)),
             );
         }
         if check.level >= 100 {
@@ -434,18 +573,30 @@ pub fn enforce(app: &App, node: &TaskRecord) -> Result<Threshold> {
             let pct = percent(row, used).unwrap_or(80);
             let usage = usage(row, used);
             tell_parent(app, task, &format!("budget {pct}% used ({usage})"));
-            let note = format!(
-                "plete: your budget is {pct}% used ({usage}). At 100% you are paused; wrap up, \
-                 or report to ask for more."
-            );
-            let told = Inbox::lock(&tasks::task_dir(app, task))
-                .and_then(|inbox| inbox.push_to(&note, None, Sender::Agent));
-            if let Err(e) = told {
-                eprintln!("plete: could not tell task {} its budget: {e:#}", task.slug);
+            if !asked {
+                warn_task(app, task, pct, &usage);
             }
         }
     }
     Ok(crossed)
+}
+
+/// What the parent is told of a row past the auto-growth limit.
+pub const AUTO_LIMIT: &str = "auto-growth limit reached; paused as in on mode";
+
+/// Tell `task`, through its inbox, that its budget is `pct`% used. Never
+/// with its inbox held: [`enforce`] runs in its Stop hook, so under `auto`
+/// the classifier's process says this, late.
+pub(super) fn warn_task(app: &App, task: &TaskRecord, pct: i64, usage: &str) {
+    let note = format!(
+        "plete: your budget is {pct}% used ({usage}). At 100% you are paused; wrap up, \
+         or report to ask for more."
+    );
+    let told = Inbox::lock(&tasks::task_dir(app, task))
+        .and_then(|inbox| inbox.push_to(&note, None, Sender::Agent));
+    if let Err(e) = told {
+        eprintln!("plete: could not tell task {} its budget: {e:#}", task.slug);
+    }
 }
 
 /// The nodes whose budgets what `node` uses counts toward: it and its
@@ -487,7 +638,8 @@ pub fn enforce_review(app: &App, review: &ReviewRecord) -> Result<Threshold> {
             &format!("review {}", review.label()),
             &review.slug,
             Link::Review(review.slug.clone()),
-            &usage(&check.row, check.used),
+            "budget used up",
+            format!("budget used up ({}); paused", usage(&check.row, check.used)),
         );
         return Ok(Threshold::Hit100);
     }
@@ -537,7 +689,7 @@ fn tell_asker(app: &App, review: &ReviewRecord, body: &str) {
 }
 
 /// Whether `task` is stopped, itself or above.
-fn stopped(app: &App, task: &TaskRecord) -> Result<bool> {
+pub(super) fn stopped(app: &App, task: &TaskRecord) -> Result<bool> {
     Ok(app.db.effective_run_state(&task.id)?.0 == RunState::Stopped)
 }
 
@@ -604,26 +756,51 @@ pub fn usage(row: &BudgetRow, (secs, turns): (i64, i64)) -> String {
 /// of, not failed on. `task_budgets.warned` says what was told already, so
 /// no earlier report holds this one back: none was sent at or after
 /// `i64::MAX`.
-fn tell_parent(app: &App, task: &TaskRecord, body: &str) {
+pub(super) fn tell_parent(app: &App, task: &TaskRecord, body: &str) {
     if let Err(e) = reports::auto_status(app, task, StatusEvent::Budget, body, i64::MAX, 0) {
         eprintln!("plete: could not report task {}'s budget: {e:#}", task.slug);
     }
 }
 
-/// Tell the user a budget is used up: something stuck, at any depth. Once
-/// per crossing, as the check that crossed it claims it.
+/// Tell the user `task` is stuck on its budget, `what` being why and `body`
+/// the detail.
+pub(super) fn tell_task_stuck(app: &App, task: &TaskRecord, what: &str, body: String) {
+    let path = match super::tree_path(app, task) {
+        Ok(path) => path,
+        Err(e) => {
+            eprintln!(
+                "plete: could not tell the user {} is stuck: {e:#}",
+                super::label(task)
+            );
+            return;
+        }
+    };
+    tell_stuck(
+        app,
+        scope::Origin::task(app, task),
+        &super::label(task),
+        &path,
+        Link::Task(task.slug.clone()),
+        what,
+        body,
+    );
+}
+
+/// Tell the user something is stuck on a budget: at any depth. Once per
+/// crossing, as the check that crossed it claims it.
 fn tell_stuck(
     app: &App,
     origin: Result<scope::Origin>,
     label: &str,
     path: &str,
     link: Link,
-    usage: &str,
+    what: &str,
+    body: String,
 ) {
     let origin = match origin {
         Ok(origin) => origin,
         Err(e) => {
-            eprintln!("plete: could not tell the user {label}'s budget is used up: {e:#}");
+            eprintln!("plete: could not tell the user {label} is stuck: {e:#}");
             return;
         }
     };
@@ -631,9 +808,9 @@ fn tell_stuck(
         raised: scope::Raised::Stuck,
         kind: "stuck",
         reference: None,
-        title: format!("plete: {label} is stuck: budget used up"),
+        title: format!("plete: {label} is stuck: {what}"),
         subtitle: Some(path.to_string()),
-        body: format!("budget used up ({usage}); paused"),
+        body,
         link: Some(link),
     };
     scope::raise(app, &origin, raise);
@@ -753,7 +930,7 @@ mod tests {
         stmt.query_map([id], |r| r.get::<_, String>(0))
             .unwrap()
             .map(Result::unwrap)
-            .filter(|b| b.starts_with("budget"))
+            .filter(|b| b.starts_with("budget") || b == AUTO_LIMIT)
             .collect()
     }
 
@@ -1232,11 +1409,11 @@ mod tests {
             Some(pct) if pct >= 80 => 80,
             _ => 0,
         };
-        let first = app.db.check_budget("m", level).unwrap().unwrap();
+        let first = app.db.check_budget("m", level, None).unwrap().unwrap();
         assert_eq!((first.level, first.newly), (100, true));
         // A second check at once tells nothing, though it still pauses.
         app.db.set_run_state("m", RunState::Run, None).unwrap();
-        let second = app.db.check_budget("m", level).unwrap().unwrap();
+        let second = app.db.check_budget("m", level, None).unwrap().unwrap();
         assert_eq!((second.level, second.newly), (100, false));
         assert_eq!(get(&app, "m").run_state, RunState::Paused);
         // A limit raised before a check is checked as raised: no pause, and
@@ -1250,7 +1427,11 @@ mod tests {
         assert_eq!(enforce(&app, &get(&app, "w")).unwrap(), Threshold::Warn80);
         app.db.charge("w", 0, 4).unwrap();
         assert_eq!(enforce(&app, &get(&app, "w")).unwrap(), Threshold::Hit100);
-        assert!(app.db.check_budget("nothing", level).unwrap().is_none());
+        assert!(app
+            .db
+            .check_budget("nothing", level, None)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -1370,5 +1551,288 @@ mod tests {
             assert!(parse_change(bad).is_err(), "{bad}");
         }
         assert!(parse_change("1h").unwrap_err().contains("start a change"));
+    }
+    /// What a spawner was asked to start, as `(slug, level)`.
+    #[derive(Default)]
+    struct Recorder {
+        asked: std::sync::Mutex<Vec<(String, u8)>>,
+        fail: bool,
+    }
+
+    impl Spawn for Recorder {
+        fn classify(&self, _: &App, task: &TaskRecord, level: u8) -> Result<()> {
+            if self.fail {
+                bail!("no such program");
+            }
+            self.asked.lock().unwrap().push((task.slug.clone(), level));
+            Ok(())
+        }
+    }
+
+    impl Recorder {
+        fn asked(&self) -> Vec<(String, u8)> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    fn auto_lab() -> (tempfile::TempDir, App) {
+        let (dir, app) = lab();
+        app.db.set_budget_mode("m", Some("auto")).unwrap();
+        app.db.set_budget_max("m", None, Some(100)).unwrap();
+        (dir, app)
+    }
+
+    #[test]
+    fn a_crossing_under_auto_starts_one_classifier_and_holds_back_the_inbox_note() {
+        let (_dir, app) = auto_lab();
+        let (w, spawn) = (get(&app, "w"), Recorder::default());
+        app.db.charge("w", 0, 79).unwrap();
+        enforce_with(&app, &w, &spawn).unwrap();
+        assert!(spawn.asked().is_empty());
+        app.db.charge("w", 0, 1).unwrap();
+        assert_eq!(enforce_with(&app, &w, &spawn).unwrap(), Threshold::Warn80);
+        assert_eq!(spawn.asked(), [("m".to_string(), 80)]);
+        // The task is not told yet (the classifier's process does, late, if
+        // it must); its parent is.
+        assert!(inbox(&app, "m").is_empty());
+        assert_eq!(
+            budget_reports(&app, "m"),
+            ["budget 80% used (80 of 100turns)"]
+        );
+        let row = app.db.budget("m").unwrap().unwrap();
+        assert_eq!((row.warned, row.consulted), (80, 80));
+        // Not again at 85%.
+        app.db.charge("w", 0, 5).unwrap();
+        enforce_with(&app, &w, &spawn).unwrap();
+        assert_eq!(spawn.asked().len(), 1);
+    }
+
+    #[test]
+    fn a_hundred_pauses_first_and_the_classifier_says_what_the_user_is_told() {
+        let (_dir, app) = auto_lab();
+        let (w, spawn) = (get(&app, "w"), Recorder::default());
+        // Straight past 80: one run, at 100.
+        app.db.charge("w", 0, 100).unwrap();
+        assert_eq!(enforce_with(&app, &w, &spawn).unwrap(), Threshold::Hit100);
+        assert_eq!(spawn.asked(), [("m".to_string(), 100)]);
+        let m = get(&app, "m");
+        assert_eq!(
+            (m.run_state, m.run_state_by),
+            (RunState::Paused, Some(Setter::Budget))
+        );
+        // The parent is told it is paused; the user waits for the answer.
+        assert_eq!(
+            budget_reports(&app, "m"),
+            ["budget used up (100 of 100turns); paused"]
+        );
+        assert!(crate::notify::queued(&app.home).is_empty());
+        // A failure to start one is `on`: the user is told at once.
+        let (_dir, app) = auto_lab();
+        let w = get(&app, "w");
+        app.db.charge("w", 0, 100).unwrap();
+        let failing = Recorder {
+            fail: true,
+            ..Recorder::default()
+        };
+        enforce_with(&app, &w, &failing).unwrap();
+        assert_eq!(crate::notify::queued(&app.home).len(), 1);
+        let log =
+            std::fs::read_to_string(crate::permissions::actions_log_for(&app, &get(&app, "m")))
+                .unwrap();
+        assert!(
+            log.contains("budget.classify") && log.contains("no such program"),
+            "{log}"
+        );
+    }
+
+    #[test]
+    fn a_failed_start_at_80_is_the_normal_warning() {
+        let (_dir, app) = auto_lab();
+        let w = get(&app, "w");
+        app.db.charge("w", 0, 80).unwrap();
+        let failing = Recorder {
+            fail: true,
+            ..Recorder::default()
+        };
+        enforce_with(&app, &w, &failing).unwrap();
+        assert_eq!(inbox(&app, "m").len(), 1);
+    }
+
+    #[test]
+    fn a_human_change_asks_again_and_on_and_off_never_ask() {
+        let (_dir, app) = auto_lab();
+        let (w, spawn) = (get(&app, "w"), Recorder::default());
+        app.db.charge("w", 0, 80).unwrap();
+        enforce_with(&app, &w, &spawn).unwrap();
+        app.db.set_budget_max("m", None, Some(200)).unwrap();
+        assert_eq!(app.db.budget("m").unwrap().unwrap().consulted, 0);
+        app.db.charge("w", 0, 80).unwrap();
+        enforce_with(&app, &w, &spawn).unwrap();
+        assert_eq!(spawn.asked().len(), 2);
+        for mode in ["on", "off"] {
+            let (_dir, app) = auto_lab();
+            app.db.set_budget_mode("m", Some(mode)).unwrap();
+            let (w, spawn) = (get(&app, "w"), Recorder::default());
+            app.db.charge("w", 0, 100).unwrap();
+            enforce_with(&app, &w, &spawn).unwrap();
+            assert!(spawn.asked().is_empty(), "{mode}");
+        }
+    }
+
+    #[test]
+    fn a_parent_and_a_child_crossing_together_are_each_asked_deepest_first() {
+        let (_dir, app) = auto_lab();
+        app.db.set_budget_max("w", None, Some(50)).unwrap();
+        app.db.set_budget_mode("w", Some("auto")).unwrap();
+        let (w, spawn) = (get(&app, "w"), Recorder::default());
+        app.db.charge("w", 0, 100).unwrap();
+        enforce_with(&app, &w, &spawn).unwrap();
+        assert_eq!(
+            spawn.asked(),
+            [("w".to_string(), 100), ("m".to_string(), 100)]
+        );
+    }
+
+    #[test]
+    fn the_same_crossing_seen_twice_or_at_once_is_asked_once() {
+        let (dir, app) = auto_lab();
+        let (w, spawn) = (get(&app, "w"), Recorder::default());
+        app.db.charge("w", 0, 80).unwrap();
+        enforce_with(&app, &w, &spawn).unwrap();
+        enforce_with(&app, &w, &spawn).unwrap();
+        assert_eq!(spawn.asked().len(), 1);
+
+        // Two hooks at once, each with its own connection.
+        app.db.set_budget_max("m", None, Some(100)).unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let spawn = std::sync::Arc::new(Recorder::default());
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let (home, spawn) = (home.clone(), spawn.clone());
+                std::thread::spawn(move || {
+                    let app = App {
+                        config: config::load_or_create(&home).unwrap(),
+                        db: Database::open(&config::index_path(&home)).unwrap(),
+                        new_home: None,
+                        home,
+                    };
+                    enforce_with(&app, &get(&app, "w"), spawn.as_ref()).unwrap();
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(spawn.asked().len(), 1, "{:?}", spawn.asked());
+    }
+
+    #[test]
+    fn past_the_safety_net_a_crossing_is_on_and_the_parent_is_told_once() {
+        let (_dir, app) = auto_lab();
+        app.db.set_grown("m", None, Some(100), 3);
+        let (w, spawn) = (get(&app, "w"), Recorder::default());
+        app.db.charge("w", 0, 80).unwrap();
+        enforce_with(&app, &w, &spawn).unwrap();
+        assert!(spawn.asked().is_empty());
+        // As `on`: the task is told, and the parent, once, of the net.
+        assert_eq!(inbox(&app, "m").len(), 1);
+        assert_eq!(
+            budget_reports(&app, "m"),
+            [AUTO_LIMIT, "budget 80% used (80 of 100turns)"]
+        );
+        app.db.charge("w", 0, 20).unwrap();
+        enforce_with(&app, &w, &spawn).unwrap();
+        assert!(spawn.asked().is_empty());
+        let told = budget_reports(&app, "m");
+        assert_eq!(
+            told.iter().filter(|b| *b == AUTO_LIMIT).count(),
+            1,
+            "{told:?}"
+        );
+        // Paused, and the user told as under `on`.
+        assert_eq!(get(&app, "m").run_state, RunState::Paused);
+        assert_eq!(crate::notify::queued(&app.home).len(), 1);
+    }
+
+    #[test]
+    fn the_real_spawn_is_a_detached_plete_with_no_identity_and_the_home() {
+        let (_dir, mut app) = auto_lab();
+        app.new_home = Some(app.home.join("new"));
+        let m = get(&app, "m");
+        let cmd = classify_command(&app, &m, 80, std::path::Path::new("/x/plete")).unwrap();
+        assert_eq!(cmd.get_program(), "nohup");
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(
+            args,
+            ["/x/plete", "budget", "classify", "m", "--level", "80", "--apply"]
+        );
+        assert_eq!(cmd.get_current_dir(), Some(app.home.as_path()));
+        let envs: std::collections::HashMap<_, _> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().to_string(), v.map(|v| v.to_owned())))
+            .collect();
+        for name in ["PLETE_HOME", "JEET_HOME"] {
+            assert_eq!(
+                envs.get(name).cloned().flatten().as_deref(),
+                Some(app.home.as_os_str()),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            envs.get("PLETE_NEW_HOME").cloned().flatten().as_deref(),
+            app.new_home.as_deref().map(|p| p.as_os_str())
+        );
+        for name in [
+            "PLETE_TASK_ID",
+            "JEET_TASK_ID",
+            "PLETE_ASSISTANT",
+            "JEET_ASSISTANT",
+        ] {
+            assert_eq!(envs.get(name), Some(&None), "{name} is removed");
+        }
+        let debug = format!("{cmd:?}");
+        assert!(debug.contains("nohup"), "{debug}");
+        // Output to the home's log, none from stdin: a `Command` does not say
+        // so, but the log is there once it is built.
+        assert!(app.home.join("classifier.log").is_file());
+    }
+
+    #[test]
+    fn spawning_returns_at_once_and_leaves_the_classifier_running() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, app) = auto_lab();
+        let m = get(&app, "m");
+        let marker = dir.path().join("marker");
+        let exe = dir.path().join("slow-plete");
+        std::fs::write(
+            &exe,
+            format!("#!/bin/sh\nsleep 3\ntouch {}\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = std::time::Instant::now();
+        let mut spawned = spawn_classifier_with(&app, &m, 80, &exe);
+        // A fork elsewhere may hold the file just written open for a moment.
+        for _ in 0..20 {
+            match &spawned {
+                Err(e) if format!("{e:#}").contains("busy") => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    spawned = spawn_classifier_with(&app, &m, 80, &exe);
+                }
+                _ => break,
+            }
+        }
+        spawned.unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(!marker.exists());
+        // And it runs on by itself.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(marker.exists());
     }
 }

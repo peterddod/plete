@@ -141,6 +141,26 @@ pub fn send(
         body,
         may_start,
         interrupt,
+        true,
+    )
+}
+
+/// [`send`] without telling the user of it, for a caller that tells them
+/// its own way (a budget's classifier): never starts a session either.
+pub fn send_unraised(
+    app: &App,
+    task: &TaskRecord,
+    kind: ReportKind,
+    body: &str,
+) -> Result<(i64, Result<Delivered>)> {
+    send_from(
+        app,
+        &Source::task(app, task)?,
+        kind,
+        body,
+        false,
+        false,
+        false,
     )
 }
 
@@ -159,6 +179,7 @@ pub fn send_review(
         body,
         may_start,
         false,
+        true,
     )
 }
 
@@ -169,12 +190,13 @@ fn send_from(
     body: &str,
     may_start: bool,
     interrupt: bool,
+    raise_user: bool,
 ) -> Result<(i64, Result<Delivered>)> {
     let (parent, body) = checked(app, src, body)?;
     let id = app
         .db
         .insert_report(&src.id, &parent.id, kind, &body, now_secs())?;
-    if let Some(raise) = report_raise(src, id, kind, &body) {
+    if let Some(raise) = report_raise(src, id, kind, &body).filter(|_| raise_user) {
         scope::raise(app, &src.origin, raise);
     }
     let delivered = deliver(app, src, &parent, id, kind, &body, may_start, interrupt);

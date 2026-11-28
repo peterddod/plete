@@ -1975,6 +1975,7 @@ mod tests {
         assert_eq!((w.base_secs, w.base_turns), (Some(3600), Some(20)));
         assert_eq!((w.mode.as_deref(), w.grows, w.consulted), (None, 0, 0));
         assert_eq!((w.last_decision.as_deref(), w.net_reported), (None, false));
+        assert!(!w.held);
         // `held` is there and clear for every existing row.
         let held: Vec<i64> = db
             .conn()
