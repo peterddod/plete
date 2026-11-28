@@ -588,7 +588,9 @@ const MIGRATIONS: &[&str] = &[
     // left unconstrained so a bad value is refused where it is used. `base_*`
     // is the limit a human set, which auto growth is bounded by; `consulted`
     // is the threshold a classifier was last asked at; `net_reported` that
-    // the auto-growth limit was told; `last_decision` a small JSON text.
+    // the auto-growth limit was told; `last_decision` a small JSON text;
+    // `held` that the budget's pause of the task is the classifier's own
+    // decision (stop or ask), which a grow above it does not undo.
     "
     ALTER TABLE task_budgets ADD COLUMN mode TEXT;
     ALTER TABLE task_budgets ADD COLUMN grows INTEGER NOT NULL DEFAULT 0;
@@ -598,6 +600,7 @@ const MIGRATIONS: &[&str] = &[
         CHECK (consulted IN (0, 80, 100));
     ALTER TABLE task_budgets ADD COLUMN last_decision TEXT;
     ALTER TABLE task_budgets ADD COLUMN net_reported INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE task_budgets ADD COLUMN held INTEGER NOT NULL DEFAULT 0;
     UPDATE task_budgets SET base_secs = max_secs, base_turns = max_turns;
     ",
 ];
@@ -1943,6 +1946,16 @@ mod tests {
         assert_eq!((w.base_secs, w.base_turns), (Some(3600), Some(20)));
         assert_eq!((w.mode.as_deref(), w.grows, w.consulted), (None, 0, 0));
         assert_eq!((w.last_decision.as_deref(), w.net_reported), (None, false));
+        // `held` is there and clear for every existing row.
+        let held: Vec<i64> = db
+            .conn()
+            .prepare("SELECT held FROM task_budgets ORDER BY task_id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(held, [0, 0]);
         // Use without a limit has no base.
         let u = db.budget("u").unwrap().unwrap();
         assert_eq!((u.base_secs, u.base_turns), (None, None));
