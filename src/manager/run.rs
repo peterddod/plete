@@ -764,7 +764,8 @@ pub fn drain(app: &App) -> Result<Vec<String>> {
             continue;
         }
         if let Some((live, max)) = full {
-            if hold(app, &task)?.is_none() {
+            // One held, or waiting on a warm-up, takes no slot: nothing to tell.
+            if hold(app, &task)?.is_none() && !app.db.warming_up(&task.id)? {
                 tell_queued(app, &task, live, max, &mut warnings)?;
             }
             continue;
@@ -1612,8 +1613,8 @@ mod tests {
         app.db
             .hold_warmup("w1", "p", "r", i64::from(std::process::id()), i64::MAX)
             .unwrap();
-        // Not admitted by any start path, and never counted live or queued
-        // on `max_live`: asked while others fill the tree, it is not queued.
+        // Not admitted by any start path, and not queued: a hold is no queued
+        // start. (A full tree needs live tmux panes, so that is not tried.)
         assert!(matches!(
             admit_start(&app, &w1).unwrap(),
             StartGate::Warming

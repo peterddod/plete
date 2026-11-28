@@ -216,7 +216,13 @@ pub fn build(app: &App, profile: &str, scope: &str) -> Result<()> {
         },
         Err(e) => wait::Outcome::Failed(format!("{e:#}")),
     };
-    wait::finish(app, profile, scope, None, &outcome)?;
+    // Only the tasks held on this very build: nohup execs, so the pid
+    // recorded for it is ours.
+    let who = wait::Who {
+        pid: Some(i64::from(std::process::id())),
+        overdue_at: None,
+    };
+    wait::finish(app, profile, scope, who, &outcome)?;
     for warning in crate::manager::run::drain(app)? {
         eprintln!("plete: {warning}");
     }

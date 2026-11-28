@@ -142,18 +142,22 @@ fn tell(app: &App, task: &TaskRecord, note: &str) {
     }
 }
 
-/// The build of `profile` for `scope` ended with `outcome`: end the hold of
-/// every task that waits on it (on build `pid`, if given: a reaper's) and
-/// queue its start (a fork, or cold, with a warning if it failed), for
-/// `run::drain` to make. Each task is released by one caller only, so the
-/// build and a reaper may both come.
-pub fn finish(
-    app: &App,
-    profile: &str,
-    scope: &str,
-    pid: Option<i64>,
-    outcome: &Outcome,
-) -> Result<()> {
+/// Which of the tasks held on a key a finisher releases.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Who {
+    /// Only those on this build.
+    pub pid: Option<i64>,
+    /// Only those whose deadline is before this time.
+    pub overdue_at: Option<i64>,
+}
+
+/// The build of `profile` for `scope` ended with `outcome`: set up and queue
+/// the start of every task held on it that `who` names (a fork, or cold, with
+/// a warning if it failed), for `run::drain` to make, and end its hold. Each
+/// task is set up first and released last, so a drain never admits it before
+/// it is ready; and released by one caller only, so the build and a reaper
+/// may both come.
+pub fn finish(app: &App, profile: &str, scope: &str, who: Who, outcome: &Outcome) -> Result<()> {
     let (decision, failed) = match outcome {
         Outcome::Built {
             cfg,
@@ -166,35 +170,37 @@ pub fn finish(
         Decision::Cold(why) => Some(format!("{} {why}", lead(failed))),
         _ => None,
     };
-    // Under the start lock a hold cannot be added to a build that is over:
-    // one that comes later finds none and builds (finds fresh) again.
-    let released = {
-        let _turn = run::start_lock(app)?;
-        let mut released = Vec::new();
-        for task in app.db.warmup_waiters(profile, scope, pid)? {
-            if app.db.release_warmup(&task.id, note.as_deref())? {
-                released.push(task);
+    // Until the list is empty under the start lock: a task that joined the
+    // build meanwhile (holds are added under it) is seen, and one that comes
+    // after finds no hold and builds (finds fresh) again.
+    loop {
+        let waiting = {
+            let _turn = run::start_lock(app)?;
+            app.db
+                .warmup_waiters(profile, scope, who.pid, who.overdue_at)?
+        };
+        if waiting.is_empty() {
+            return Ok(());
+        }
+        for task in &waiting {
+            // Started some other way meanwhile: only its hold is left to end.
+            let running = crate::tmux::pane_alive(&crate::runtime::session_name(task));
+            if !running {
+                if let Err(e) = start_as(app, task, profile, scope, &decision, note.as_deref()) {
+                    // Not stranded: it starts cold, and says why.
+                    let note = format!("warm-up skipped: could not set up its start: {e:#}");
+                    let _ = app.db.note_warmup(&task.id, profile, scope, &note);
+                    tell(app, task, &note);
+                }
+            }
+            // A task another finisher took is its to queue.
+            if app.db.release_warmup(&task.id, note.as_deref())? && !running {
+                if let Err(e) = app.db.queue_start(&task.id, now_secs()) {
+                    eprintln!("plete: could not queue task {}'s start: {e:#}", task.slug);
+                }
             }
         }
-        released
-    };
-    for task in &released {
-        // Started some other way meanwhile: nothing more to do for it.
-        if crate::tmux::pane_alive(&crate::runtime::session_name(task)) {
-            continue;
-        }
-        if let Err(e) = start_as(app, task, profile, scope, &decision, note.as_deref()) {
-            // Not stranded: it starts cold, and says why.
-            let note = format!("warm-up skipped: could not set up its start: {e:#}");
-            let _ = app.db.note_warmup(&task.id, profile, scope, &note);
-            tell(app, task, &note);
-        }
-        // Whatever else went wrong with the others, this one is queued.
-        if let Err(e) = app.db.queue_start(&task.id, now_secs()) {
-            eprintln!("plete: could not queue task {}'s start: {e:#}", task.slug);
-        }
     }
-    Ok(())
 }
 
 /// Set `task` up for the start `decision` makes of it.
@@ -234,18 +240,19 @@ fn start_as(
 pub fn reap(app: &App) -> Result<()> {
     let now = now_secs();
     for (profile, scope, pid, due) in app.db.warmup_builds()? {
-        let why = match (crate::review::process_alive(pid as u32), now > due) {
+        let alive = crate::review::process_alive(pid as u32);
+        let why = match (alive, now > due) {
             (false, _) => "the build ended without a result",
             (true, true) => "the build did not end in time",
             (true, false) => continue,
         };
-        finish(
-            app,
-            &profile,
-            &scope,
-            Some(pid),
-            &Outcome::Failed(why.into()),
-        )?;
+        // A build that is gone took all its tasks with it; one that merely
+        // runs late, only those past their own deadline.
+        let who = Who {
+            pid: Some(pid),
+            overdue_at: alive.then_some(now),
+        };
+        finish(app, &profile, &scope, who, &Outcome::Failed(why.into()))?;
     }
     Ok(())
 }
@@ -335,7 +342,7 @@ mod tests {
     const FAR: i64 = i64::MAX;
 
     #[test]
-    fn a_held_task_is_charged_nothing_before_its_agent_starts() {
+    fn finishing_a_hold_leaves_the_budget_rows_alone() {
         let (_dir, app) = lab();
         task(&app, "a");
         app.db.set_budget_max("a", Some(600), Some(10)).unwrap();
@@ -355,7 +362,7 @@ mod tests {
             can_fork: true,
             ready: ready(1000),
         };
-        finish(&app, "p", "r", None, &outcome).unwrap();
+        finish(&app, "p", "r", Who::default(), &outcome).unwrap();
         assert_eq!(queued(&app), ["a"]);
         assert_eq!(used(&app), before);
     }
@@ -391,7 +398,7 @@ mod tests {
             can_fork: true,
             ready: ready(1000),
         };
-        finish(&app, "p", "r", None, &outcome).unwrap();
+        finish(&app, "p", "r", Who::default(), &outcome).unwrap();
         for slug in ["a", "b"] {
             assert!(!app.db.warming_up(slug).unwrap());
             assert_eq!(
@@ -402,7 +409,7 @@ mod tests {
         }
         assert_eq!(queued(&app), ["a", "b"]);
         // Nobody is left for a second finisher.
-        finish(&app, "p", "r", None, &outcome).unwrap();
+        finish(&app, "p", "r", Who::default(), &outcome).unwrap();
         assert_eq!(queued(&app), ["a", "b"]);
     }
 
@@ -413,7 +420,14 @@ mod tests {
             task(&app, slug);
             hold(&app, slug, "r", 1, FAR);
         }
-        finish(&app, "p", "r", None, &Outcome::Failed("timed out".into())).unwrap();
+        finish(
+            &app,
+            "p",
+            "r",
+            Who::default(),
+            &Outcome::Failed("timed out".into()),
+        )
+        .unwrap();
         for slug in ["a", "b"] {
             assert_eq!(app.db.task_fork_base(slug).unwrap(), None);
             assert_eq!(
@@ -446,7 +460,7 @@ mod tests {
             can_fork: true,
             ready,
         };
-        finish(&app, "p", "r", None, &outcome).unwrap();
+        finish(&app, "p", "r", Who::default(), &outcome).unwrap();
         assert_eq!(
             app.db.warmup_note("a").unwrap().as_deref(),
             Some("warm-up skipped: the warm-up left no CONTEXT.md")
@@ -478,19 +492,15 @@ mod tests {
     }
 
     #[test]
-    fn a_task_started_meanwhile_is_released_and_left_alone() {
+    fn an_overdue_hold_is_released_without_those_that_joined_the_same_build() {
         let (_dir, app) = lab();
-        task(&app, "a");
-        hold(&app, "a", "r", 1, FAR);
-        let cfg = cfg();
-        let outcome = Outcome::Built {
-            cfg: &cfg,
-            can_fork: true,
-            ready: ready(1000),
-        };
-        // Its agent is not running here, so it is released and queued as
-        // ever; a running one is skipped by `pane_alive` (no tmux in tests).
-        finish(&app, "p", "r", None, &outcome).unwrap();
-        assert_eq!(queued(&app), ["a"]);
+        task(&app, "late");
+        hold(&app, "late", "r", alive(), 1);
+        task(&app, "joined");
+        hold(&app, "joined", "r", alive(), FAR);
+        reap(&app).unwrap();
+        assert!(!app.db.warming_up("late").unwrap());
+        assert!(app.db.warming_up("joined").unwrap());
+        assert_eq!(queued(&app), ["late"]);
     }
 }

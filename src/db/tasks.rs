@@ -1107,22 +1107,25 @@ impl Database {
     }
 
     /// The tasks held for the warm-up of `profile` for `scope`, oldest first;
-    /// only those on build `pid`, if given.
+    /// only those on build `pid`, and past their deadline at `overdue_at`,
+    /// if given.
     pub fn warmup_waiters(
         &self,
         profile: &str,
         scope: &str,
         pid: Option<i64>,
+        overdue_at: Option<i64>,
     ) -> Result<Vec<TaskRecord>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!(
             "SELECT {} FROM task_warmup w JOIN tasks t ON t.id = w.task_id
              WHERE w.profile = ?1 AND w.scope = ?2 AND w.build_pid IS NOT NULL
                AND (?3 IS NULL OR w.build_pid = ?3)
+               AND (?4 IS NULL OR w.due_at < ?4)
              ORDER BY t.created_at, w.rowid",
             prefixed_columns("t")
         ))?;
-        let rows = stmt.query_map(params![profile, scope, pid], task_from_row)?;
+        let rows = stmt.query_map(params![profile, scope, pid, overdue_at], task_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -2375,13 +2378,18 @@ mod tests {
         // finisher of 7 alone finds none.
         db.repoint_warmup("prof", "repo", 7, 8).unwrap();
         assert!(db
-            .warmup_waiters("prof", "repo", Some(7))
+            .warmup_waiters("prof", "repo", Some(7), None)
             .unwrap()
             .is_empty());
-        assert_eq!(db.warmup_waiters("prof", "repo", Some(8)).unwrap().len(), 2);
+        assert_eq!(
+            db.warmup_waiters("prof", "repo", Some(8), None)
+                .unwrap()
+                .len(),
+            2
+        );
         db.repoint_warmup("prof", "repo", 8, 7).unwrap();
         let waiting: Vec<_> = db
-            .warmup_waiters("prof", "repo", None)
+            .warmup_waiters("prof", "repo", None, None)
             .unwrap()
             .into_iter()
             .map(|t| t.id)

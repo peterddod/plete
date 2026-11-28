@@ -1456,8 +1456,9 @@ fn node_only(command: Option<&Commands>) -> Option<&'static str> {
         Commands::Todo { .. } => Some("keep the assistant's todo list"),
         // They spend a headless session or delete what others share; its
         // parent decides. Not `build`, which is internal: `task new` launches
-        // it, and while that runs under a task's agent the build is anchored
-        // to the task by its process ancestry, whatever its environment says.
+        // it, and who it is judged to be by process ancestry is not reliable
+        // once `task new` returns (it is anchored to the task's agent while
+        // that runs, and to no one after), so it must not depend on it.
         Commands::Warmup {
             command: Some(WarmupCommands::Refresh { .. } | WarmupCommands::Clear { .. }),
         } => Some("rebuild or delete a warm-up"),
