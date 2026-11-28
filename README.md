@@ -1976,6 +1976,83 @@ into tasks.
 | `plete cd` | `plete exec` (subshell) or `plete cd` via init-shell |
 | `plete cd --print` | `plete path` |
 
+## What's new in v0.18
+
+Budgets get modes, including one where a classifier decides what to do at a
+limit; profiles can be warmed up once and every later task forks the result;
+and a dev build can no longer be pointed at your real home by mistake.
+
+### Budgets
+
+- **`[budget] mode = "on" | "off" | "auto"`.** `on` (the default) is the
+  behaviour you know: warn at 80%, pause at 100%. `off` records limits and
+  enforces nothing. `auto` has a small classifier decide at 80% and 100%
+  whether to grow the limit, stop the task or ask.
+- **Per task and per profile.** `plete task new --budget-mode on|off|auto`, a
+  profile's `budget_mode`, or `plete task budget <task> --mode
+  on|off|auto|inherit`. Tasks below inherit unless they set one.
+- **A safety net for `auto`.** `max_grows` (default 3) and `max_growth`
+  (default 3, a multiple of what a person set); past either, `auto` acts as
+  `on` and the parent is told once. A classifier that fails leaves you with
+  `on` for that crossing.
+- **Visible.** `plete task budget` and `plete task show` print the mode, where
+  it comes from, the grows used and the last decision; the TUI shows `BUDGET
+  OFF` and `↑n` for a grown `auto` task.
+
+### Warm-up
+
+- **`[warmup]` in a profile** builds one read-only exploration of a repo or
+  project; later tasks of that profile start as a **fork** of it instead of
+  exploring again. `[warmup.refresh]` says when it goes stale.
+- **`plete warmup ls|show|refresh|clear`** list, read, rebuild and delete
+  warm-ups; `plete task new --cold` skips one for a single task.
+- **It never blocks a task**: a failed or slow warm-up starts the task cold.
+  The saving is mostly time, not tokens ([Session warm-up](#session-warm-up)).
+
+### Safety
+
+- **Home guard.** A dev build refuses `PLETE_NEW_HOME`, `PLETE_HOME` and
+  `JEET_HOME` when they name your real `~/.jeet` or `~/.plete`, at first use,
+  not only at index migration.
+- **apt.** The release workflow installs `apt-utils` before it builds the apt
+  repository, so the apt publish step works again.
+
+### Config keys and deprecations
+
+| Key | Change |
+|---|---|
+| `[budget] mode` | new: `on` (default), `off`, `auto` |
+| `[budget] max_grows` | new, default 3 |
+| `[budget] max_growth` | new, default 3 |
+| `[budget] classifier_model` | new, default `haiku` |
+| `[budget] classifier_command` | new; default is the harness's tool-less mode, other harnesses need it set |
+| `[budget] classifier_timeout_secs` | new, default 90 |
+| profile `budget_mode` | new |
+| profile `[warmup]`: `prompt`, `per`, `max_turns`, `timeout`, `max_base_tokens` | new |
+| profile `[warmup.refresh]`: `every`, `commits`, `lines`, `paths` | new |
+| `task new --budget-mode`, `--cold`; `task budget --mode`; `plete warmup …` | new flags and commands |
+
+No key is deprecated in v0.18. The v0.17 deprecations (`plete manager …`,
+`[managers]`, `[permissions.manager]`, `[models] manager`, `manager.*`
+capabilities) are still read and still print their deprecation line; v0.17
+said they would go in this release, and they have not.
+
+**Upgrading to v0.18.0:** the index moves from **schema v16 to v19** the first
+time any v0.18 command opens it: **v17** records the session a task's first
+start forks, **v18** a task held for a warm-up build, and **v19** the budget
+mode columns. Before anything changes the index is copied to
+`$PLETE_HOME/backups/index-v16-<unix time>.db`, and the migration is refused
+if the copy cannot be made. **v0.17 and older refuse the index afterwards**,
+so upgrade every plete you run at once, the one `plete watch` runs included.
+
+After upgrading:
+
+1. **`brew upgrade plete`** (`sudo apt upgrade plete` on Debian and Ubuntu).
+2. **Restart agents** with `plete task restart <slug>`, the assistant
+   included, so they get the new skills and settings.
+3. **Budgets:** nothing changes until you choose. To turn them off, set
+   `[budget] mode = "off"`; to let the classifier decide, `mode = "auto"`.
+
 ## What's new in v0.17
 
 The explorer grows panes, a file viewer and finders; any task can have tasks
