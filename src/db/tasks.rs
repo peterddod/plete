@@ -374,19 +374,22 @@ pub struct Net {
 }
 
 impl Net {
-    /// Whether `row` may not be grown any more: it has grown `max_grows`
-    /// times, or each limit it has is `max_growth ×` the one a human set.
-    pub fn spent(self, row: &BudgetRow) -> bool {
-        let unit = |max: Option<i64>, base: Option<i64>| match (max, base.or(max)) {
-            (Some(max), Some(base)) => Some(max >= base.saturating_mul(self.max_growth)),
-            _ => None,
+    /// Whether `row` may not be grown any more where a threshold of `at`%
+    /// was crossed (`used`: seconds, turns): it has grown `max_grows` times,
+    /// or a limit that is at `at`% or more used is already `max_growth ×`
+    /// the one a human set. A limit that has not crossed does not matter:
+    /// a grow has to raise the one that did.
+    pub fn spent(self, row: &BudgetRow, used: (i64, i64), at: u8) -> bool {
+        let capped = |max: Option<i64>, base: Option<i64>, used: i64| match (max, base.or(max)) {
+            (Some(max), Some(base)) => {
+                used.saturating_mul(100) / max.max(1) >= i64::from(at)
+                    && max >= base.saturating_mul(self.max_growth)
+            }
+            _ => false,
         };
-        let (secs, turns) = (
-            unit(row.max_secs, row.base_secs),
-            unit(row.max_turns, row.base_turns),
-        );
         row.grows >= self.max_grows
-            || (secs.is_some() || turns.is_some()) && secs.unwrap_or(true) && turns.unwrap_or(true)
+            || capped(row.max_secs, row.base_secs, used.0)
+            || capped(row.max_turns, row.base_turns, used.1)
     }
 }
 
@@ -1885,12 +1888,47 @@ impl Database {
     /// Set `id`'s own budget mode override; `None` clears it, so the task
     /// inherits. A task with no budget row gets one with no limits. What was
     /// told is left as it is: see [`Database::restart_told`].
+    ///
+    /// A change of the stored mode away from `auto` also drops what a
+    /// classifier was asked (`consulted`) in the row and in the rows that
+    /// inherit it, so an answer for `auto`, still on its way, is stale when
+    /// it lands.
     pub fn set_budget_mode(&self, id: &str, mode: Option<&str>) -> Result<()> {
-        self.conn().execute(
+        let conn = self.conn();
+        let was: Option<String> = conn
+            .query_row(
+                "SELECT mode FROM task_budgets WHERE task_id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        conn.execute(
             "INSERT INTO task_budgets (task_id, mode) VALUES (?1, ?2)
              ON CONFLICT(task_id) DO UPDATE SET mode = excluded.mode",
             params![id, mode],
         )?;
+        // Away from `auto` (or, for a row that inherited, to a mode of its
+        // own that is not): an answer for it is stale.
+        let away = match (was.as_deref(), mode) {
+            (Some("auto"), new) => new != Some("auto"),
+            (None, Some(new)) => new != "auto",
+            _ => false,
+        };
+        if away {
+            conn.execute(
+                "WITH RECURSIVE sub(id, depth) AS (
+                     SELECT ?1, 0
+                     UNION
+                     SELECT t.id, sub.depth + 1 FROM tasks t JOIN sub ON t.parent_id = sub.id
+                     LEFT JOIN task_budgets b ON b.task_id = t.id
+                     WHERE sub.depth < ?2 AND b.mode IS NULL
+                 )
+                 UPDATE task_budgets SET consulted = 0
+                 WHERE task_id IN (SELECT id FROM sub)",
+                params![id, MAX_HOPS],
+            )?;
+        }
         Ok(())
     }
 
@@ -1974,7 +2012,7 @@ impl Database {
         let mut consult = None;
         let mut net_hit = false;
         if let (Some(net), true, true) = (net, newly, at >= 80) {
-            match net.spent(&row) {
+            match net.spent(&row, used, at) {
                 false if at > row.consulted => {
                     tx.execute(
                         "UPDATE task_budgets SET consulted = ?2 WHERE task_id = ?1",
@@ -2056,12 +2094,19 @@ impl Database {
     /// (which tells everything over), in the meantime leaves everything as
     /// it is and this false. A task a person paused or stopped keeps that;
     /// only the hold and the decision are recorded.
+    ///
+    /// `held` records the pause as the classifier's own decision, which a
+    /// grow above does not undo; a mechanical stop (no room above, a grow
+    /// that does not cover) is not, so one that gives room frees it. False
+    /// too, and nothing written, when a person or a node holds the task:
+    /// that is theirs.
     pub fn hold_budget(
         &self,
         id: &str,
         saw: &BudgetRow,
         level: u8,
         last_decision: &str,
+        held: bool,
     ) -> Result<bool> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2074,10 +2119,17 @@ impl Database {
         {
             return Ok(false);
         }
+        let Some(task) = get_task_in(&tx, id)? else {
+            return Ok(false);
+        };
+        let theirs = task.run_state != RunState::Run && task.run_state_by != Some(Setter::Budget);
+        if theirs {
+            return Ok(false);
+        }
         set_run_state_in(&tx, id, RunState::Paused, Some(&Setter::Budget))?;
         tx.execute(
-            "UPDATE task_budgets SET held = 1, last_decision = ?2 WHERE task_id = ?1",
-            params![id, last_decision],
+            "UPDATE task_budgets SET held = ?3, last_decision = ?2 WHERE task_id = ?1",
+            params![id, last_decision, held],
         )?;
         tx.commit()?;
         Ok(true)

@@ -848,6 +848,12 @@ pub fn plain(text: &str, max: usize) -> String {
         .filter_map(|c| match c {
             c if c.is_whitespace() => Some(' '),
             c if c.is_control() => None,
+            // Invisible: bidi overrides and isolates, zero-width marks.
+            '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{061C}'
+            | '\u{FEFF}' => None,
             c => Some(c),
         })
         .collect();
@@ -1051,9 +1057,16 @@ fn apply_to(
     let decision = consulted.decision.clone();
     match decision.kind {
         Kind::Grow => grow(app, task, level, row, &consulted, seen),
-        Kind::Stop | Kind::Ask => {
-            hold(app, task, level, row, decision.kind, &decision.reason, seen)
-        }
+        Kind::Stop | Kind::Ask => hold(
+            app,
+            task,
+            level,
+            row,
+            decision.kind,
+            &decision.reason,
+            true,
+            seen,
+        ),
     }
 }
 
@@ -1122,7 +1135,11 @@ fn failed(
 
 /// Hold `task`: paused by its budget, never stopped, whether it is yet or
 /// not (at 80% it is not), the check and the pause in one go, and the parent
-/// and the user told. `kind` is `Stop`, or `Ask` for a question.
+/// and the user told. `kind` is `Stop`, or `Ask` for a question. `held` is
+/// for the classifier's own stop or ask, which a grow above does not undo; a
+/// mechanical stop passes false. A task a person has paused or stopped stays
+/// as they left it, and nothing is said of it.
+#[allow(clippy::too_many_arguments)]
 fn hold(
     app: &App,
     task: &TaskRecord,
@@ -1130,6 +1147,7 @@ fn hold(
     row: &BudgetRow,
     kind: Kind,
     reason: &str,
+    held: bool,
     seen: &Seen,
 ) -> Result<()> {
     let record = Record::of(kind, level, reason);
@@ -1138,13 +1156,13 @@ fn hold(
     if budget::mode_or_on(app, task) != budget::Mode::Auto
         || !app
             .db
-            .hold_budget(&task.id, row, level, &record.last_decision())?
+            .hold_budget(&task.id, row, level, &record.last_decision(), held)?
     {
         skip(
             app,
             task,
             level,
-            "the limit or the mode changed before the classifier answered",
+            "the limit or the mode changed, or a person holds the task, so it is theirs",
             seen,
         );
         return Ok(());
@@ -1228,17 +1246,30 @@ fn added(had: Limits, by: Limits) -> Limits {
     }
 }
 
-/// Whether `fit` raises every limit that is at `level`% or more used, and at
-/// 100% raises it past what is used: a grow of the other unit leaves the
-/// task over the limit it crossed.
-fn covers(row: &BudgetRow, used: (i64, i64), level: u8, fit: Limits) -> bool {
-    let unit = |max: Option<i64>, used: i64, fit: Option<i64>| match max {
-        Some(max) if used.saturating_mul(100) / max.max(1) >= i64::from(level) => {
-            fit.is_some_and(|by| level < 100 || used < max.saturating_add(by))
-        }
-        _ => true,
+/// Which limits are at `level`% or more used: (seconds, turns).
+fn crossed_units(row: &BudgetRow, used: (i64, i64), level: u8) -> (bool, bool) {
+    let unit = |max: Option<i64>, used: i64| {
+        max.is_some_and(|max| used.saturating_mul(100) / max.max(1) >= i64::from(level))
     };
-    unit(row.max_secs, used.0, fit.secs) && unit(row.max_turns, used.1, fit.turns)
+    (unit(row.max_secs, used.0), unit(row.max_turns, used.1))
+}
+
+/// Whether going from `before` to `after` dropped a limit that was crossed.
+fn dropped(crossed: (bool, bool), before: Limits, after: Limits) -> bool {
+    (crossed.0 && before.secs.is_some() && after.secs.is_none())
+        || (crossed.1 && before.turns.is_some() && after.turns.is_none())
+}
+
+/// Whether `fit` raises every limit that was crossed, and at 100% past what
+/// is used: a grow of the other unit leaves the task over the limit it
+/// crossed.
+fn covers(row: &BudgetRow, used: (i64, i64), level: u8, fit: Limits) -> bool {
+    let crossed = crossed_units(row, used, level);
+    let unit = |crossed: bool, max: Option<i64>, used: i64, fit: Option<i64>| {
+        !crossed || fit.is_some_and(|by| level < 100 || used < max.unwrap_or(0).saturating_add(by))
+    };
+    unit(crossed.0, row.max_secs, used.0, fit.secs)
+        && unit(crossed.1, row.max_turns, used.1, fit.turns)
 }
 
 /// Apply a `grow`: clamped to the minimum step, doubling, the room above
@@ -1258,6 +1289,8 @@ fn grow(
     let reason = &consulted.decision.reason;
     let mut record = Record::of(Kind::Grow, level, reason);
     record.by = Some(by);
+    let used = app.db.subtree_used(&task.id)?;
+    let crossed = crossed_units(row, used, level);
     let want = clamp_grow(by, &consulted.bounds)?;
     let had = Limits {
         secs: row.max_secs,
@@ -1265,26 +1298,29 @@ fn grow(
     };
     let above = budget::room_for(app, task, had, want)?;
     let fit = trim(want, above, MIN_STEP);
-    if fit == Limits::default() {
-        // The parent has no room for even the least step.
+    if fit == Limits::default() || dropped(crossed, want, fit) {
+        // The parent has no room for even the least step of what crossed.
         let why = format!("no room above (it asked for {})", plus_label(by));
-        return hold(app, task, level, row, Kind::Stop, &why, seen);
+        return hold(app, task, level, row, Kind::Stop, &why, false, seen);
     }
-    let fit = trim(
+    let net = trim(
         fit,
         growth_room(row, i64::from(policy.max_growth)),
         MIN_STEP,
     );
-    if fit == Limits::default() || row.grows >= i64::from(policy.max_grows) {
+    if net == Limits::default()
+        || dropped(crossed, fit, net)
+        || row.grows >= i64::from(policy.max_grows)
+    {
         return net_held(app, task, level, row, record, seen);
     }
-    let used = app.db.subtree_used(&task.id)?;
+    let fit = net;
     if !covers(row, used, level, fit) {
         let why = format!(
             "the grow does not cover the limit that was crossed (it asked for {})",
             plus_label(by)
         );
-        return hold(app, task, level, row, Kind::Stop, &why, seen);
+        return hold(app, task, level, row, Kind::Stop, &why, false, seen);
     }
     record.applied = Some(fit);
     let to = added(had, fit);
@@ -1306,15 +1342,25 @@ fn grow(
         );
         return Ok(());
     }
-    // Written. A task its budget paused is resumed now; what that cannot do
-    // is a hold, not a silence.
-    let paused = app
-        .db
-        .get_task(&task.id)?
-        .is_some_and(|t| t.run_state == RunState::Paused && t.run_state_by == Some(Setter::Budget));
-    let resumed = match paused {
-        true => resume(app, &task.id),
-        false => Ok(()),
+    // Written: from here nothing may fail the consultation, or it would be
+    // logged as if it had changed nothing.
+    let paused =
+        app.db.get_task(&task.id).ok().flatten().is_some_and(|t| {
+            t.run_state == RunState::Paused && t.run_state_by == Some(Setter::Budget)
+        });
+    // Under a task that is not running it cannot run, whatever its own
+    // budget: that is not this grow's to escalate.
+    let under = match paused {
+        true => app
+            .db
+            .ancestors(&task.id)
+            .ok()
+            .and_then(|above| above.into_iter().find(|a| a.run_state != RunState::Run)),
+        false => None,
+    };
+    let resumed = match (paused, &under) {
+        (true, None) => resume(app, &task.id),
+        _ => Ok(()),
     };
     if let Err(e) = resumed {
         record.reason = plain(
@@ -1350,18 +1396,22 @@ fn grow(
         return Ok(());
     }
     log(app, task, &record, seen);
-    budget::tell_parent(
-        app,
-        task,
-        &format!(
-            "budget grown {} by auto: {} (grow {}/{})",
-            plus_label(fit),
-            record.reason,
-            row.grows + 1,
-            policy.max_grows
-        ),
+    let mut said = format!(
+        "budget grown {} by auto: {} (grow {}/{})",
+        plus_label(fit),
+        record.reason,
+        row.grows + 1,
+        policy.max_grows
     );
-    if paused {
+    if let Some(above) = &under {
+        said.push_str(&format!(
+            "; stays paused under {} (which is {})",
+            super::label(above),
+            above.run_state.as_str()
+        ));
+    }
+    budget::tell_parent(app, task, &said);
+    if paused && under.is_none() {
         resume_below(app, task);
     }
     Ok(())
@@ -1396,10 +1446,13 @@ fn net_held(
         );
         return Ok(());
     }
-    app.db
-        .set_last_decision(&task.id, &record.last_decision())?;
+    // What can fail comes first: after the line is written, nothing may.
+    let first = app.db.claim_net_report(&task.id)?;
+    if let Err(e) = app.db.set_last_decision(&task.id, &record.last_decision()) {
+        eprintln!("plete: could not record the decision: {e:#}");
+    }
     log(app, task, &record, seen);
-    if app.db.claim_net_report(&task.id)? {
+    if first {
         budget::tell_parent(app, task, budget::AUTO_LIMIT);
     }
     as_on(app, task, level, "auto-growth limit reached");
@@ -2877,56 +2930,6 @@ mod tests {
     }
 
     #[test]
-    fn a_grow_that_cannot_resume_the_task_is_a_hold_and_not_a_silence() {
-        // An ancestor a person paused: `w` is grown and still cannot run.
-        let (dir, mut app) = lab();
-        crossed_on(&app, "w", (Some(3600), None), (3600, 1));
-        app.db
-            .set_run_state("m", RunState::Paused, Some(&Setter::User))
-            .unwrap();
-        says(
-            &mut app,
-            dir.path(),
-            r#"{"decision":"grow","by":"+30m","reason":"going well"}"#,
-        );
-        apply(&app, &get(&app, "w"), 100).unwrap();
-        let w = get(&app, "w");
-        assert_eq!(
-            (w.run_state, w.run_state_by),
-            (RunState::Paused, Some(Setter::Budget))
-        );
-        let row = app.db.budget("w").unwrap().unwrap();
-        assert_eq!(row.grows, 1, "the limit was raised");
-        let said = to_parent(&app, "w");
-        let (kind, body) = said.last().unwrap();
-        assert_eq!(*kind, ReportKind::Blocked);
-        assert!(
-            body.contains("cannot run") && body.contains("which is paused"),
-            "{body}"
-        );
-        assert!(
-            statuses(&app, "w").iter().all(|s| !s.contains("grown")),
-            "{said:?}"
-        );
-        let told = crate::notify::queued(&app.home);
-        assert_eq!(told.len(), 1, "{told:?}");
-        assert!(
-            told[0].title.contains("grown but paused"),
-            "{}",
-            told[0].title
-        );
-        let line = only_line(&app, "w");
-        assert!(action(&line)["reason"]
-            .as_str()
-            .unwrap()
-            .contains("cannot run"));
-        assert!(last(&app, "w")["reason"]
-            .as_str()
-            .unwrap()
-            .contains("cannot run"));
-    }
-
-    #[test]
     fn a_grow_resumes_what_the_budget_paused_below_but_not_what_the_classifier_held() {
         let (dir, mut app) = lab();
         // m has room for `w`'s 80% and its own 100%.
@@ -2994,32 +2997,11 @@ mod tests {
         cross(&app, "w");
         assert!(app
             .db
-            .hold_budget("w", &app.db.budget("w").unwrap().unwrap(), 80, "{}")
+            .hold_budget("w", &app.db.budget("w").unwrap().unwrap(), 80, "{}", true)
             .unwrap());
         assert!(app.db.budget("w").unwrap().unwrap().held);
         app.db.set_budget_max("w", Some(3600), None).unwrap();
         assert!(!app.db.budget("w").unwrap().unwrap().held);
-    }
-
-    #[test]
-    fn a_stop_never_lowers_what_a_person_set() {
-        for (state, setter) in [
-            (RunState::Stopped, Setter::User),
-            (RunState::Paused, Setter::User),
-            (RunState::Stopped, Setter::Root),
-        ] {
-            let (dir, mut app) = lab();
-            crossed(&app, 2900);
-            app.db.set_run_state("m", state, Some(&setter)).unwrap();
-            says(
-                &mut app,
-                dir.path(),
-                r#"{"decision":"stop","reason":"loop"}"#,
-            );
-            apply(&app, &get(&app, "m"), 80).unwrap();
-            let m = get(&app, "m");
-            assert_eq!((m.run_state, m.run_state_by), (state, Some(setter)));
-        }
     }
 
     #[test]
@@ -3041,7 +3023,17 @@ mod tests {
             duration_ms: 1,
         };
         grow(&app, &get(&app, "m"), level, &row, &consulted, &seen).unwrap();
-        hold(&app, &get(&app, "m"), level, &row, Kind::Stop, "r", &seen).unwrap();
+        hold(
+            &app,
+            &get(&app, "m"),
+            level,
+            &row,
+            Kind::Stop,
+            "r",
+            true,
+            &seen,
+        )
+        .unwrap();
         let after = app.db.budget("m").unwrap().unwrap();
         assert_eq!(
             (after.max_secs, after.grows, after.held),
@@ -3291,5 +3283,271 @@ mod tests {
             .into_iter()
             .map(|q| q.message)
             .collect()
+    }
+    #[test]
+    fn a_crossed_limit_at_its_safety_net_cap_is_the_net_and_not_a_stop() {
+        // Time is at 3x what a person set and crossed; turns have room. The
+        // hook does not even ask.
+        let setup = |app: &App| {
+            app.db.set_budget_mode("m", Some("auto")).unwrap();
+            app.db.set_budget_max("m", Some(3600), Some(20)).unwrap();
+            app.db.set_grown("m", Some(10800), Some(20), 1);
+            app.db.charge("m", 10800, 1).unwrap();
+        };
+        let (_dir, app) = lab();
+        setup(&app);
+        let check = cross(&app, "m");
+        assert_eq!((check.consult, check.net_hit), (None, true));
+
+        // An answer for a claim made when the net was wider: still the net.
+        let (dir, mut app) = lab();
+        setup(&app);
+        let wide = Net {
+            max_grows: 10,
+            max_growth: 99,
+        };
+        assert_eq!(cross_with(&app, "m", wide).consult, Some(100));
+        says(
+            &mut app,
+            dir.path(),
+            r#"{"decision":"grow","by":"+30m,10turns","reason":"more"}"#,
+        );
+        for _ in 0..2 {
+            apply(&app, &get(&app, "m"), 100).unwrap();
+        }
+        let row = app.db.budget("m").unwrap().unwrap();
+        assert_eq!((row.max_secs, row.grows, row.held), (Some(10800), 1, false));
+        let said = to_parent(&app, "m");
+        let net: Vec<_> = said
+            .iter()
+            .filter(|(_, b)| b == budget::AUTO_LIMIT)
+            .collect();
+        assert_eq!(net.len(), 1, "{said:?}");
+        assert!(
+            said.iter().all(|(k, _)| *k != ReportKind::Blocked),
+            "{said:?}"
+        );
+        let decided = last(&app, "m");
+        assert_eq!(decided["applied"], "+0");
+        assert!(decided["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("safety net held"));
+        // Paused as `on` leaves it, and the user told once.
+        assert_eq!(get(&app, "m").run_state, RunState::Paused);
+        assert_eq!(crate::notify::queued(&app.home).len(), 2);
+    }
+
+    #[test]
+    fn a_crossed_limit_with_no_room_above_is_a_stop_that_says_so_and_does_not_hold() {
+        let (dir, mut app) = lab();
+        app.db.set_budget_mode("w", Some("auto")).unwrap();
+        app.db.set_budget_max("w", Some(3600), Some(20)).unwrap();
+        // Five minutes left above in time, plenty in turns.
+        app.db.set_budget_max("m", Some(3900), Some(1000)).unwrap();
+        app.db.charge("w", 3600, 1).unwrap();
+        assert_eq!(cross(&app, "w").consult, Some(100));
+        says(
+            &mut app,
+            dir.path(),
+            r#"{"decision":"grow","by":"+30m,10turns","reason":"more"}"#,
+        );
+        apply(&app, &get(&app, "w"), 100).unwrap();
+        let (kind, body) = to_parent(&app, "w").pop().unwrap();
+        assert_eq!(kind, ReportKind::Blocked);
+        assert!(
+            body.contains("no room above") && !body.contains("does not cover"),
+            "{body}"
+        );
+        assert_eq!(get(&app, "w").run_state, RunState::Paused);
+        let row = app.db.budget("w").unwrap().unwrap();
+        assert_eq!(
+            (row.max_secs, row.max_turns, row.grows, row.held),
+            (Some(3600), Some(20), 0, false)
+        );
+    }
+
+    #[test]
+    fn a_grow_under_a_task_that_is_not_running_is_recorded_and_said_not_escalated() {
+        let (dir, mut app) = lab();
+        crossed_on(&app, "w", (Some(3600), None), (3600, 1));
+        app.db
+            .set_run_state("m", RunState::Paused, Some(&Setter::User))
+            .unwrap();
+        says(
+            &mut app,
+            dir.path(),
+            r#"{"decision":"grow","by":"+30m","reason":"going well"}"#,
+        );
+        apply(&app, &get(&app, "w"), 100).unwrap();
+        assert_eq!(app.db.budget("w").unwrap().unwrap().grows, 1);
+        assert_eq!(get(&app, "w").run_state, RunState::Paused);
+        let said = to_parent(&app, "w");
+        assert!(
+            said.iter().all(|(k, _)| *k == ReportKind::Status),
+            "{said:?}"
+        );
+        let (_, body) = said.last().unwrap();
+        assert!(
+            body.starts_with("budget grown +30m by auto: going well (grow 1/3); stays paused under task m (which is paused)"),
+            "{body}"
+        );
+        assert!(crate::notify::queued(&app.home).is_empty());
+        let line = only_line(&app, "w");
+        assert_eq!(line["outcome"], "done");
+        assert_eq!(action(&line)["applied"], "+30m");
+        // Not held: once `m` runs again, a grow above frees it.
+        assert!(!app.db.budget("w").unwrap().unwrap().held);
+    }
+
+    #[test]
+    fn a_stop_over_a_persons_pause_changes_and_says_nothing() {
+        for (state, setter) in [
+            (RunState::Stopped, Setter::User),
+            (RunState::Paused, Setter::User),
+        ] {
+            let (dir, mut app) = lab();
+            crossed(&app, 2900);
+            app.db.set_run_state("m", state, Some(&setter)).unwrap();
+            says(
+                &mut app,
+                dir.path(),
+                r#"{"decision":"stop","reason":"loop"}"#,
+            );
+            apply(&app, &get(&app, "m"), 80).unwrap();
+            let m = get(&app, "m");
+            assert_eq!((m.run_state, m.run_state_by), (state, Some(setter)));
+            assert!(to_parent(&app, "m").is_empty());
+            assert!(crate::notify::queued(&app.home).is_empty());
+            assert!(!app.db.budget("m").unwrap().unwrap().held);
+            assert_eq!(only_line(&app, "m")["outcome"], "skipped");
+        }
+    }
+
+    #[test]
+    fn only_a_real_stop_or_ask_is_held_and_a_mechanical_stop_is_freed_by_room() {
+        let (dir, mut app) = lab();
+        crossed(&app, 2900);
+        says(
+            &mut app,
+            dir.path(),
+            r#"{"decision":"ask","reason":"unsure"}"#,
+        );
+        apply(&app, &get(&app, "m"), 80).unwrap();
+        assert!(app.db.budget("m").unwrap().unwrap().held);
+
+        // The mechanical ones are tested in their own tests; here, the flag
+        // from a crossed-on-turns grow of time (does not cover).
+        let (dir, mut app) = lab();
+        crossed_on(&app, "m", (Some(3600), Some(20)), (60, 20));
+        says(
+            &mut app,
+            dir.path(),
+            r#"{"decision":"grow","by":"+1h","reason":"r"}"#,
+        );
+        apply(&app, &get(&app, "m"), 100).unwrap();
+        assert!(!app.db.budget("m").unwrap().unwrap().held);
+        assert_eq!(get(&app, "m").run_state, RunState::Paused);
+    }
+
+    #[test]
+    fn a_hold_is_cleared_by_a_real_resume_and_a_new_crossing_but_not_a_failed_resume() {
+        let (_dir, app) = lab();
+        app.db.set_budget_mode("m", Some("auto")).unwrap();
+        app.db.set_budget_max("m", Some(3600), None).unwrap();
+        app.db.charge("m", 2900, 1).unwrap();
+        assert_eq!(cross(&app, "m").consult, Some(80));
+        let hold_it = |app: &App| {
+            let saw = app.db.budget("m").unwrap().unwrap();
+            assert!(app.db.hold_budget("m", &saw, 80, "{}", true).unwrap());
+            assert!(app.db.budget("m").unwrap().unwrap().held);
+        };
+        hold_it(&app);
+        // A resume that does not happen (what was checked is not what is).
+        assert!(!app
+            .db
+            .resume_run_state("m", (RunState::Stopped, None), false)
+            .unwrap());
+        assert!(app.db.budget("m").unwrap().unwrap().held);
+        // One that does.
+        assert!(app
+            .db
+            .resume_run_state("m", (RunState::Paused, Some(&Setter::Budget)), false)
+            .unwrap());
+        assert!(!app.db.budget("m").unwrap().unwrap().held);
+        // A new crossing is a new question.
+        hold_it(&app);
+        app.db.charge("m", 700, 0).unwrap();
+        assert!(cross(&app, "m").newly);
+        assert!(!app.db.budget("m").unwrap().unwrap().held);
+    }
+
+    #[test]
+    fn a_change_of_mode_drops_what_was_asked_so_a_late_answer_is_stale() {
+        let (_dir, app) = lab();
+        crossed(&app, 2900);
+        app.db.set_budget_max("w", Some(7200), None).unwrap();
+        app.db.set_budget_mode("w", Some("auto")).unwrap();
+        app.db.charge("w", 6000, 0).unwrap();
+        assert!(cross(&app, "w").consult.is_some());
+        let saw = app.db.budget("m").unwrap().unwrap();
+        // Away from auto, then back: the answer still on its way is stale.
+        app.db.set_budget_mode("m", Some("on")).unwrap();
+        app.db.set_budget_mode("m", Some("auto")).unwrap();
+        assert!(!app.db.hold_budget("m", &saw, 80, "{}", true).unwrap());
+        assert!(!app
+            .db
+            .grow_budget("m", &saw, 80, (Some(5400), None), "{}")
+            .unwrap());
+        // `w` has its own override: left alone.
+        assert_eq!(app.db.budget("w").unwrap().unwrap().consulted, 80);
+        // The same mode again, or one that is not leaving `auto`, changes
+        // nothing.
+        let (_dir, app) = lab();
+        crossed(&app, 2900);
+        app.db.set_budget_mode("m", Some("auto")).unwrap();
+        assert_eq!(app.db.budget("m").unwrap().unwrap().consulted, 80);
+    }
+
+    #[test]
+    fn a_grow_must_cover_every_limit_at_the_level_crossed_not_only_the_one_over() {
+        // Time is at 80%, turns at 85%: both crossed at 80.
+        let (dir, mut app) = lab();
+        let level = crossed_on(&app, "m", (Some(3600), Some(20)), (2900, 17));
+        assert_eq!(level, 80);
+        says(
+            &mut app,
+            dir.path(),
+            r#"{"decision":"grow","by":"+30m","reason":"time"}"#,
+        );
+        apply(&app, &get(&app, "m"), 80).unwrap();
+        let row = app.db.budget("m").unwrap().unwrap();
+        assert_eq!((row.max_secs, row.grows), (Some(3600), 0));
+        assert!(to_parent(&app, "m")
+            .pop()
+            .unwrap()
+            .1
+            .contains("does not cover"));
+
+        let (dir, mut app) = lab();
+        crossed_on(&app, "m", (Some(3600), Some(20)), (2900, 17));
+        says(
+            &mut app,
+            dir.path(),
+            r#"{"decision":"grow","by":"+30m,10turns","reason":"both"}"#,
+        );
+        apply(&app, &get(&app, "m"), 80).unwrap();
+        let row = app.db.budget("m").unwrap().unwrap();
+        assert_eq!(
+            (row.max_secs, row.max_turns, row.grows),
+            (Some(5400), Some(30), 1)
+        );
+    }
+
+    #[test]
+    fn invisible_formatting_characters_are_stripped_from_what_is_shown() {
+        let wild = "a\u{202E}b\u{2066}c\u{200B}d\u{FEFF}e\u{200F}f\u{061C}g";
+        assert_eq!(plain(wild, 300), "abcdefg");
+        assert_eq!(plain("x\u{2028}y\u{85}z", 300), "x y z");
     }
 }

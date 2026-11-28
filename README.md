@@ -1291,10 +1291,11 @@ answers one JSON object, `grow` (with `by`), `stop` or `ask`, with a reason.
   below it, if within its own limits); one a person paused or stopped is
   not. A grow must raise every limit that was crossed (asked only for time
   when it crossed on turns, it is a `stop`: "does not cover the limit that was
-  crossed"), and if the task still cannot run after it (an ancestor a person
-  paused, say) the task stays paused and its parent and the user are told, as
-  for a stop. Its parent gets `budget grown +1h by auto: <reason> (grow 2/3)`.
-  The user is told nothing.
+  crossed"; at its safety-net cap or with no room above it is the net or a
+  "no room above" stop). A grown task under one that is not running stays
+  paused, and its parent's status says under which; any other failure to
+  resume it is told to its parent and the user, as for a stop. Its parent gets
+  `budget grown +1h by auto: <reason> (grow 2/3)`. The user is told nothing.
 - `stop` pauses the task, by its budget (never stopped: `plete task resume`
   works), and its parent gets `blocked`. `ask` pauses it and its parent gets a
   `question`; answer it by raising the budget and resuming. The user is
