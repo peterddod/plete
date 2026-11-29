@@ -320,6 +320,11 @@ pub struct AssistantConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow: Vec<String>,
 
+    /// Capabilities it is denied: [`ASSISTANT_DEFAULT_ON`] ones it would
+    /// hold without being listed, and any `allow` names; a denied one wins.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny: Vec<String>,
+
     /// Desktop notification for each action it takes (default: on).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify: Option<bool>,
@@ -340,9 +345,29 @@ pub struct AssistantConfig {
 impl AssistantConfig {
     fn is_empty(&self) -> bool {
         self.allow.is_empty()
+            && self.deny.is_empty()
             && self.notify.is_none()
             && self.rules.is_empty()
             && self.push.is_none()
+    }
+
+    /// What the assistant may do: `allow`, with [`ASSISTANT_DEFAULT_ON`]
+    /// added, less `deny`. Every read of the assistant's list goes through
+    /// this.
+    pub fn effective_allow(&self) -> Vec<String> {
+        let mut list = self.allow.clone();
+        for name in ASSISTANT_DEFAULT_ON {
+            if !list.iter().any(|a| permissions::is(a, name)) {
+                list.push(name.to_string());
+            }
+        }
+        list.retain(|a| {
+            let Some(held) = permissions::capability(a.trim()) else {
+                return true;
+            };
+            !self.deny.iter().any(|d| permissions::is(d, held.name))
+        });
+        list
     }
 
     pub fn notify(&self) -> bool {
@@ -1113,7 +1138,11 @@ pub const HELD_FLOOR: &[&str] = &["pr.merge", "pr.comment", "pr.review", "task.d
 
 /// Capabilities no default grant holds unless the user names them in
 /// `[managers] worker_default` or `manager_default`: given by name only.
-pub const NAMED_ONLY: &[&str] = &["assistant.interrupt"];
+pub const NAMED_ONLY: &[&str] = &["assistant.interrupt", "issue.create"];
+
+/// Capabilities the assistant holds without `[assistant] allow` listing
+/// them, unless `[assistant] deny` does.
+pub const ASSISTANT_DEFAULT_ON: &[&str] = &["issue.create"];
 
 /// The tree's keys in `[tasks]` (or `[managers]`), checked and with their
 /// defaults filled in.

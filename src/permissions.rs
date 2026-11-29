@@ -114,6 +114,11 @@ pub const CAPABILITIES: &[Capability] = &[
         "submit pull request reviews",
         &["gh pr review"],
     ),
+    ext(
+        "issue.create",
+        "create issues and sub-issues, and comment on or close them when archiving",
+        &["gh issue create", "gh api *sub_issues*"],
+    ),
     cap("pr.merge", "merge pull requests", &["plete pr merge"]),
     cap("project.read", "list projects", &["plete projects ls"]),
     cap("project.create", "make projects", &["plete projects new"]),
@@ -339,7 +344,7 @@ pub fn capability(name: &str) -> Option<&'static Capability> {
 
 /// Whether `name`, as written in config or a grant, is `capability`, by
 /// its name or an old one.
-fn is(name: &str, capability: &str) -> bool {
+pub(crate) fn is(name: &str, capability: &str) -> bool {
     self::capability(name.trim()).is_some_and(|c| c.name == capability)
 }
 
@@ -448,7 +453,13 @@ fn at_terminal_of(
 /// The capabilities `[assistant] allow` lists that plete knows: the root's
 /// list, which every list below it is cut by.
 fn root_list(app: &App) -> Vec<&'static str> {
-    known(app.config.assistant.allow.iter().map(String::as_str))
+    known(
+        app.config
+            .assistant
+            .effective_allow()
+            .iter()
+            .map(String::as_str),
+    )
 }
 
 /// The capabilities among `names` that plete knows, once each.
@@ -1011,6 +1022,11 @@ pub fn refusal(capability: &str, allow: &[String], config_path: &Path) -> Option
          ask the user to do it, or to allow it there",
         config_path.display()
     );
+    if config::ASSISTANT_DEFAULT_ON.contains(&capability) {
+        message.push_str(&format!(
+            " (`{capability}` is on unless `[assistant] deny` lists it; remove it there)"
+        ));
+    }
     let unknown: Vec<&str> = allow
         .iter()
         .map(|a| a.trim())
@@ -1023,6 +1039,53 @@ pub fn refusal(capability: &str, allow: &[String], config_path: &Path) -> Option
         ));
     }
     Some(message)
+}
+
+/// Check that `caller` may create issues on GitHub (`issue.create`; the user
+/// always may), `action` saying what: the refusal as an error, logged for the
+/// assistant. Returns the action to [`Authorized::record`] once it has run.
+pub fn authorize_issue_create(
+    app: &App,
+    caller: &Caller,
+    action: String,
+) -> Result<Option<Authorized>> {
+    const CAP: &str = "issue.create";
+    match caller {
+        Caller::User => Ok(None),
+        Caller::Root => {
+            let log = actions_log(&app.home);
+            if let Some(message) = refusal(
+                CAP,
+                &app.config.assistant.effective_allow(),
+                &config::config_path(&app.home),
+            ) {
+                if let Err(e) = append(&log, CAP, &action, Outcome::Denied, None) {
+                    eprintln!("plete: warning: could not write {}: {e:#}", log.display());
+                }
+                bail!(message);
+            }
+            Ok(Some(Authorized {
+                capability: CAP,
+                action,
+                log,
+                notify: app.config.assistant.notify().then(|| app.home.clone()),
+            }))
+        }
+        Caller::Node(node) => {
+            if !effective(app, node)?.contains(&CAP) {
+                let about = self::capability(CAP).map_or("do that", |c| c.about);
+                let cut = cut_by(app, node, CAP)?;
+                bail!(node_refusal(&node.slug, about, CAP, cut.as_deref()));
+            }
+            Ok(Some(Authorized {
+                capability: CAP,
+                action,
+                log: actions_log_for(app, node),
+                notify: None,
+            }))
+        }
+        Caller::Review(review) => bail!("review {}'s agent may not create issues", review.label()),
+    }
 }
 
 /// Check that the caller may clone `url` into the store, which `plete
@@ -1039,7 +1102,7 @@ pub fn may_clone(app: &App, url: &str) -> Result<Option<Authorized>> {
             let log = actions_log(&app.home);
             let message = refusal(
                 "repo.clone",
-                &app.config.assistant.allow,
+                &app.config.assistant.effective_allow(),
                 &config::config_path(&app.home),
             );
             // Logged as a refused `plete clone` is ([`authorize_as`]).
@@ -1386,7 +1449,7 @@ pub fn authorize_as(
     let settings = &app.config.assistant;
     let log = actions_log(&app.home);
     let config_path = config::config_path(&app.home);
-    if let Some(message) = refusal(capability, &settings.allow, &config_path) {
+    if let Some(message) = refusal(capability, &settings.effective_allow(), &config_path) {
         let about = self::capability(capability).map_or("", |c| c.about);
         let tried = action.unwrap_or_else(|| about.to_string());
         if let Err(e) = append(&log, capability, &tried, Outcome::Denied, None) {

@@ -851,7 +851,7 @@ pub fn assistant_hooks(
     task_id: &str,
     wake: bool,
 ) -> HookSetup {
-    let mut allow = permissions::allowed_commands(&settings.allow);
+    let mut allow = permissions::allowed_commands(&settings.effective_allow());
     allow.extend(permissions::GH_READ_ONLY.iter().map(|c| c.to_string()));
     HookSetup {
         exe,
@@ -1258,6 +1258,7 @@ mod tests {
     fn the_assistant_is_pre_approved_what_it_is_allowed() {
         let settings = AssistantConfig {
             allow: vec!["task.send".into()],
+            deny: Vec::new(),
             notify: None,
             rules: Vec::new(),
             push: None,
@@ -1500,6 +1501,7 @@ mod tests {
     fn the_assistant_is_denied_merging_and_force_pushes_but_may_comment() {
         let settings = AssistantConfig {
             allow: Vec::new(),
+            deny: Vec::new(),
             notify: None,
             rules: Vec::new(),
             push: None,
@@ -1539,6 +1541,7 @@ mod tests {
         let session = uuid::Uuid::new_v4().to_string();
         let settings = AssistantConfig {
             allow: every,
+            deny: Vec::new(),
             notify: None,
             rules: Vec::new(),
             push: None,
@@ -1609,6 +1612,7 @@ mod tests {
         let task = uuid::Uuid::new_v4().to_string();
         let settings = AssistantConfig {
             allow: Vec::new(),
+            deny: Vec::new(),
             notify: None,
             rules: Vec::new(),
             push: None,

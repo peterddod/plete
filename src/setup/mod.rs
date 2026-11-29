@@ -135,7 +135,7 @@ pub fn target_path(home: &Path, id: &str) -> Result<PathBuf> {
 
 /// Check a staged `config.toml` as plete would read it: its deserializer,
 /// then the `[managers]` and `[review]` policies, the capabilities in
-/// `[assistant] allow` and the backends of `[notify] via`, which are
+/// `[assistant] allow` and `deny` and the backends of `[notify] via`, which are
 /// otherwise checked only where used.
 pub fn check_config(text: &str) -> Result<()> {
     let config: Config = toml::from_str(text).context("parse")?;
@@ -144,6 +144,11 @@ pub fn check_config(text: &str) -> Result<()> {
     for name in &config.assistant.allow {
         if let Err(e) = permissions::parse_capability(name) {
             bail!("[assistant] allow: {e}");
+        }
+    }
+    for name in &config.assistant.deny {
+        if let Err(e) = permissions::parse_capability(name) {
+            bail!("[assistant] deny: {e}");
         }
     }
     crate::notify::check(&config.notify)?;

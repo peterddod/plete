@@ -60,9 +60,12 @@ pub fn new(app: &App, args: &NewTaskArgs) -> Result<()> {
         .prompt
         .map(|prompt| from_sender(app, &caller, prompt).map(|(prompt, _)| prompt))
         .transpose()?;
-    // Read before anything is made: with no gh, or no such issue, nothing is.
-    let issue = args
+    // `--issue` with no value makes one. One that exists is read before
+    // anything is made: with no gh, or no such issue, nothing is.
+    let make_issue = args.issue == Some("");
+    let mut issue = args
         .issue
+        .filter(|spec| !spec.is_empty())
         .map(|spec| read_issue(app, args.repos, spec))
         .transpose()?;
     let prompt = match (prompt, &issue) {
@@ -72,15 +75,6 @@ pub fn new(app: &App, args: &NewTaskArgs) -> Result<()> {
     let prompt = match prompt.as_deref().map(messages::brief).transpose() {
         Ok(prompt) => prompt,
         Err(e) => bail!("--prompt: {e:#}"),
-    };
-    // On `<number>-<name>`, as GitHub's own branches for an issue are.
-    let default_branch = match (&issue, args.branch, args.repos.len()) {
-        (Some(issue), None, 1) => Some(format!(
-            "{}-{}",
-            issue.row.number,
-            tasks::slugify(args.name)
-        )),
-        _ => None,
     };
     let flags = notify_flags(app, &caller, d)?;
     let profile = match args.agent {
@@ -124,6 +118,20 @@ pub fn new(app: &App, args: &NewTaskArgs) -> Result<()> {
         Some(id) => app.db.get_task(id)?,
         None => None,
     };
+    // Made last before the task, so nothing that could refuse it leaves an
+    // issue behind.
+    if make_issue {
+        issue = Some(create_issue(app, &caller, args)?);
+    }
+    // On `<number>-<name>`, as GitHub's own branches for an issue are.
+    let default_branch = match (&issue, args.branch, args.repos.len()) {
+        (Some(issue), None, 1) => Some(format!(
+            "{}-{}",
+            issue.row.number,
+            tasks::slugify(args.name)
+        )),
+        _ => None,
+    };
     let created = tasks::create(
         app,
         &NewTask {
@@ -134,7 +142,18 @@ pub fn new(app: &App, args: &NewTaskArgs) -> Result<()> {
             child: plan.as_ref().map(|plan| (&caller, plan)),
             inherit_project: true,
         },
-    )?;
+    );
+    // An issue made for it stays, never closed: say which.
+    let created = match (created, issue.as_ref().filter(|_| make_issue)) {
+        (Err(e), Some(issue)) => {
+            return Err(e.context(format!(
+                "the issue {} ({}) was made and is kept; the task was not",
+                issue.row.short(),
+                issue.row.url
+            )))
+        }
+        (created, _) => created?,
+    };
     warn_all(&created.warnings);
     if let Some(issue) = &issue {
         if let Err(e) = app.db.link_issue(&created.task.id, &issue.row) {
@@ -196,6 +215,64 @@ impl LinkedIssue {
             issue,
         }
     }
+}
+
+/// The label plete puts on the issues it makes.
+const ISSUE_LABEL: &str = "plete";
+
+/// Make an issue in the task's first `--repo` for `plete task new --issue`,
+/// assigned to the user, titled as the task is named, with the brief as its
+/// body and a footer saying where it came from. Refused, with nothing made,
+/// without `issue.create` or on a repository the user cannot write to.
+fn create_issue(app: &App, caller: &Caller, args: &NewTaskArgs) -> Result<LinkedIssue> {
+    let Some(first) = args.repos.first() else {
+        bail!("--issue with no number makes an issue, and needs a --repo to make it in");
+    };
+    let repo_id = tasks::repo_id_of(app, first)?;
+    let repo = issues::gh_repo(&repo_id);
+    let dir = Path::new(".");
+    let authorized = permissions::authorize_issue_create(
+        app,
+        caller,
+        format!("created an issue in {repo} for task {}", args.name),
+    )?;
+    let permission = github::repo_permission(dir, repo)
+        .map_err(|e| anyhow::anyhow!("could not read your access to {repo} from GitHub: {e:#}"))?;
+    if !github::can_write(&permission) {
+        bail!(
+            "{repo} is read-only for you ({permission}), so no issue is made there; \
+             `--issue <number>` links one that exists"
+        );
+    }
+    let login = github::current_user(dir)
+        .map_err(|e| anyhow::anyhow!("could not read who you are on GitHub: {e:#}"))?;
+    let slug = tasks::unique_slug(app, &tasks::slugify(args.name))?;
+    let d = args.delegation;
+    let mut body = args.prompt.unwrap_or_default().trim().to_string();
+    for (label, text) in [("Goal", &d.goal), ("Done when", &d.done_when)] {
+        if let Some(text) = text {
+            body.push_str(&format!("\n\n{label}: {}", text.trim()));
+        }
+    }
+    body.push_str(&format!("\n\n---\nCreated by plete task {slug}"));
+    let labels: &[&str] =
+        match github::ensure_label(dir, repo, ISSUE_LABEL, "Made by plete for a task") {
+            true => &[ISSUE_LABEL],
+            false => &[],
+        };
+    let made = github::issue_create(dir, repo, args.name.trim(), &body, labels, &login);
+    if let Some(authorized) = authorized {
+        authorized.record(made.as_ref().err().map(|e| format!("{e:#}")));
+    }
+    let issue = made.map_err(|e| anyhow::anyhow!("could not make the issue in {repo}: {e:#}"))?;
+    eprintln!(
+        "plete: made issue {repo}#{}: {}",
+        issue.number, issue.html_url
+    );
+    Ok(LinkedIssue {
+        row: issues::row_of(&repo_id, &issue, None),
+        issue,
+    })
 }
 
 /// Read the issue `spec` names, refusing before anything is made when a live
