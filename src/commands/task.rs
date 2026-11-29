@@ -41,6 +41,8 @@ pub struct NewTaskArgs<'a> {
     pub branch: Option<&'a str>,
     /// `--issue`: the issue to link, as typed.
     pub issue: Option<&'a str>,
+    /// `--no-issue`: no sub-issue under a linked parent.
+    pub no_issue: bool,
     pub prompt: Option<&'a str>,
     /// `--pr`: the task's own PR policy.
     pub pr: Option<PrMode>,
@@ -54,20 +56,38 @@ pub struct NewTaskArgs<'a> {
 pub fn new(app: &App, args: &NewTaskArgs) -> Result<()> {
     // Fenced, then checked, before the task is made: the length check sees
     // the final text, and a brief that cannot be given makes nothing.
-    let d = args.delegation;
     let caller = permissions::caller(app)?;
+    let mut delegation = args.delegation.clone();
     let prompt = args
         .prompt
         .map(|prompt| from_sender(app, &caller, prompt).map(|(prompt, _)| prompt))
         .transpose()?;
     // `--issue` with no value makes one. One that exists is read before
     // anything is made: with no gh, or no such issue, nothing is.
-    let make_issue = args.issue == Some("");
+    let mut make_issue = args.issue == Some("");
     let mut issue = args
         .issue
         .filter(|spec| !spec.is_empty())
         .map(|spec| read_issue(app, args.repos, spec))
         .transpose()?;
+    // The issue above one that is linked: a task under the task of that issue.
+    let mut issue_above: Option<github::ParentIssue> = None;
+    let mut reparented = None;
+    if let Some(linked) = &issue {
+        match github::issue_parent(Path::new("."), linked.row.repo(), linked.row.number) {
+            Ok(above) => issue_above = above,
+            Err(e) => note(format!(
+                "could not read what {} is a sub-issue of, so the task is not placed under its parent's task: {e:#}",
+                linked.row.short()
+            )),
+        }
+        if let Some(slug) = issue_above
+            .as_ref()
+            .and_then(|above| up_parent(app, &caller, above, delegation.parent.as_deref()))
+        {
+            reparented = Some(delegation.parent.replace(slug));
+        }
+    }
     let prompt = match (prompt, &issue) {
         (Some(prompt), Some(issue)) => Some(with_issue(&prompt, issue)?),
         (prompt, _) => prompt,
@@ -76,52 +96,132 @@ pub fn new(app: &App, args: &NewTaskArgs) -> Result<()> {
         Ok(prompt) => prompt,
         Err(e) => bail!("--prompt: {e:#}"),
     };
-    let flags = notify_flags(app, &caller, d)?;
+    let flags = notify_flags(app, &caller, &delegation)?;
     let profile = match args.agent {
         Some(name) => Some(profiles::find(
             app,
             name,
-            profile_project(app, &caller, args).as_deref(),
+            profile_project(app, &caller, args, &delegation).as_deref(),
         )?),
         None => None,
     };
     // The user's task is top-level unless given a parent; what the
     // assistant or a manager makes reports to it (M12).
-    let plan = match (&caller, &d.parent) {
-        (Caller::User, None) => {
-            if d.goal.is_some()
-                || d.done_when.is_some()
-                || d.allow.is_some()
-                || !d.budget.is_empty()
-                || d.budget_mode.is_some()
-            {
-                bail!(
-                    "--goal/--done/--allow/--budget/--budget-mode are for a task with a parent; add --parent {}",
-                    assistant::SLUG
-                );
+    let plan_for = |d: &Delegation| -> Result<Option<tasks::NewNode>> {
+        match (&caller, &d.parent) {
+            (Caller::User, None) => {
+                if d.goal.is_some()
+                    || d.done_when.is_some()
+                    || d.allow.is_some()
+                    || !d.budget.is_empty()
+                    || d.budget_mode.is_some()
+                {
+                    bail!(
+                        "--goal/--done/--allow/--budget/--budget-mode are for a task with a parent; add --parent {}",
+                        assistant::SLUG
+                    );
+                }
+                Ok(None)
             }
-            None
+            _ => {
+                let (d, max_children) = with_profile(d, profile.as_ref())?;
+                Ok(Some(tasks::plan_child(
+                    app,
+                    &caller,
+                    TaskKind::Work,
+                    args.name,
+                    &d,
+                    max_children,
+                )?))
+            }
         }
-        _ => {
-            let (d, max_children) = with_profile(d, profile.as_ref())?;
-            Some(tasks::plan_child(
-                app,
-                &caller,
-                TaskKind::Work,
-                args.name,
-                &d,
-                max_children,
-            )?)
+    };
+    let plan = match (plan_for(&delegation), reparented) {
+        (Ok(plan), _) => plan,
+        // Placing it under its issue's parent is a courtesy: when that task
+        // cannot take it, it is made as it would be without the link.
+        (Err(e), Some(original)) => {
+            note(format!(
+                "not placed under the task of its parent issue: {e:#}"
+            ));
+            delegation.parent = original;
+            plan_for(&delegation)?
         }
+        (Err(e), None) => return Err(e),
     };
     let parent = match plan.as_ref().and_then(|p| p.record.parent_id.as_deref()) {
         Some(id) => app.db.get_task(id)?,
         None => None,
     };
+    // A task under one linked to an issue is a sub-issue of it, when it can be.
+    let parent_issue = match &parent {
+        Some(parent) if !args.no_issue => app.db.task_issue(&parent.id)?,
+        _ => None,
+    };
+    let first_repo_id = args
+        .repos
+        .first()
+        .and_then(|r| tasks::repo_id_of(app, r).ok());
+    let mut attach_under: Option<IssueRow> = None;
+    let mut known_permission = None;
+    if let Some(above) = &parent_issue {
+        match (args.issue, &issue) {
+            // Neither given: one is made when every condition holds.
+            (None, _) => match sub_issue_possible(app, &caller, first_repo_id.as_deref(), above) {
+                Ok(permission) => {
+                    make_issue = true;
+                    known_permission = Some(permission);
+                    attach_under = Some(above.clone());
+                }
+                Err(why) => note(format!("no sub-issue of {} was made: {why}", above.short())),
+            },
+            // Made for it: attach it when it is under the same owner.
+            (Some(""), _) => match same_owner(first_repo_id.as_deref(), above) {
+                Ok(()) => attach_under = Some(above.clone()),
+                Err(why) => note(format!(
+                    "the new issue is not attached under {}: {why}",
+                    above.short()
+                )),
+            },
+            // One that exists: attach it if it has no parent yet.
+            (Some(_), Some(linked)) => match &issue_above {
+                Some(theirs) => {
+                    if theirs.repo_id().as_deref() != Some(above.repo_id.as_str())
+                        || theirs.number != above.number
+                    {
+                        note(format!(
+                            "{} is a sub-issue of another issue already, so it is not attached under {}",
+                            linked.row.short(),
+                            above.short()
+                        ));
+                    }
+                }
+                None => match sub_issue_possible(app, &caller, Some(&linked.row.repo_id), above) {
+                    Ok(_) => attach_under = Some(above.clone()),
+                    Err(why) => note(format!(
+                        "{} is not attached under {}: {why}",
+                        linked.row.short(),
+                        above.short()
+                    )),
+                },
+            },
+            (Some(_), None) => {}
+        }
+    }
     // Made last before the task, so nothing that could refuse it leaves an
-    // issue behind.
+    // issue behind. One made only because the parent is linked never fails
+    // the command: the task is made without it.
     if make_issue {
-        issue = Some(create_issue(app, &caller, args)?);
+        let implicit = args.issue.is_none();
+        match create_issue(app, &caller, args, known_permission) {
+            Ok(created) => issue = Some(created),
+            Err(e) if implicit => {
+                note(format!("no sub-issue was made: {e:#}"));
+                attach_under = None;
+                make_issue = false;
+            }
+            Err(e) => return Err(e),
+        }
     }
     // On `<number>-<name>`, as GitHub's own branches for an issue are.
     let default_branch = match (&issue, args.branch, args.repos.len()) {
@@ -168,6 +268,25 @@ pub fn new(app: &App, args: &NewTaskArgs) -> Result<()> {
             created.task.name,
             issue.row.short()
         );
+        if let Some(above) = &attach_under {
+            match github::attach_sub_issue(
+                Path::new("."),
+                above.repo(),
+                above.number,
+                issue.row.issue_id,
+            ) {
+                Ok(()) => eprintln!(
+                    "plete: {} is a sub-issue of {}",
+                    issue.row.short(),
+                    above.short()
+                ),
+                Err(e) => note(format!(
+                    "{} is linked but not attached under {}: {e:#}",
+                    issue.row.short(),
+                    above.short()
+                )),
+            }
+        }
     }
     if let Some(note) = plan
         .as_ref()
@@ -201,6 +320,95 @@ pub fn new(app: &App, args: &NewTaskArgs) -> Result<()> {
     }
 }
 
+/// The task a linked issue's parent issue has, to put the new task under:
+/// the one a live task holds, when `caller` may make a task under it and no
+/// `--parent` (`explicit`) says otherwise. Its slug.
+fn up_parent(
+    app: &App,
+    caller: &Caller,
+    above: &github::ParentIssue,
+    explicit: Option<&str>,
+) -> Option<String> {
+    let id = app
+        .db
+        .live_task_id_for_issue(&above.repo_id()?, above.number)
+        .ok()??;
+    let task = app.db.get_task(&id).ok()??;
+    if let Some(explicit) = explicit {
+        if explicit != task.slug && explicit != task.name {
+            note(format!(
+                "--parent {explicit} wins over task {}, which holds the issue above this one",
+                task.slug
+            ));
+        }
+        return None;
+    }
+    match permissions::resolve(
+        app,
+        caller,
+        &permissions::Target::Parent(Some(task.slug.clone())),
+    ) {
+        Ok(_) => Some(task.slug),
+        Err(e) => {
+            note(format!(
+                "not placed under task {}, which holds the issue above this one: {e:#}",
+                task.slug
+            ));
+            None
+        }
+    }
+}
+
+/// What plete says when it does less than it could have, without failing.
+fn note(line: String) {
+    eprintln!("plete: note: {line}");
+}
+
+/// The owner of `github.com/owner/repo`.
+fn owner_of(repo_id: &str) -> &str {
+    issues::gh_repo(repo_id)
+        .split('/')
+        .next()
+        .unwrap_or_default()
+}
+
+/// Whether an issue in `repo_id` may go under `above`: GitHub attaches
+/// sub-issues within an owner only.
+fn same_owner(repo_id: Option<&str>, above: &IssueRow) -> Result<(), String> {
+    let repo_id = repo_id.ok_or("the task has no --repo")?;
+    match owner_of(repo_id) == owner_of(&above.repo_id) {
+        true => Ok(()),
+        false => Err(format!(
+            "{} is under another owner than {}",
+            issues::gh_repo(repo_id),
+            above.short()
+        )),
+    }
+}
+
+/// Whether a sub-issue of `above` can be made or attached in `repo_id` for
+/// this task: it has a repo, the creator holds `issue.create`, the owner is
+/// the same and the repository is writable. The user's permission on it, or
+/// the one condition that fails.
+fn sub_issue_possible(
+    app: &App,
+    caller: &Caller,
+    repo_id: Option<&str>,
+    above: &IssueRow,
+) -> Result<String, String> {
+    same_owner(repo_id, above)?;
+    if !permissions::may_create_issues(app, caller) {
+        return Err("it takes `issue.create`, which you do not hold".to_string());
+    }
+    let repo = issues::gh_repo(repo_id.unwrap_or_default());
+    let permission = github::repo_permission(Path::new("."), repo)
+        .map_err(|e| format!("could not read your access to {repo}: {e:#}"))?;
+    match github::can_write(&permission) {
+        true => Ok(permission),
+        false => Err(format!("{repo} is read-only for you ({permission})")),
+    }
+}
+
 /// An issue read for `--issue`, and the fence it goes into the brief in.
 pub(crate) struct LinkedIssue {
     row: IssueRow,
@@ -221,7 +429,12 @@ impl LinkedIssue {
 /// assigned to the user (no labels: plete never makes or applies one), titled as the task is named, with the brief as its
 /// body and a footer saying where it came from. Refused, with nothing made,
 /// without `issue.create` or on a repository the user cannot write to.
-fn create_issue(app: &App, caller: &Caller, args: &NewTaskArgs) -> Result<LinkedIssue> {
+fn create_issue(
+    app: &App,
+    caller: &Caller,
+    args: &NewTaskArgs,
+    known_permission: Option<String>,
+) -> Result<LinkedIssue> {
     let Some(first) = args.repos.first() else {
         bail!("--issue with no number makes an issue, and needs a --repo to make it in");
     };
@@ -233,8 +446,12 @@ fn create_issue(app: &App, caller: &Caller, args: &NewTaskArgs) -> Result<Linked
         caller,
         format!("created an issue in {repo} for task {}", args.name),
     )?;
-    let permission = github::repo_permission(dir, repo)
-        .map_err(|e| anyhow::anyhow!("could not read your access to {repo} from GitHub: {e:#}"))?;
+    let permission = match known_permission {
+        Some(permission) => permission,
+        None => github::repo_permission(dir, repo).map_err(|e| {
+            anyhow::anyhow!("could not read your access to {repo} from GitHub: {e:#}")
+        })?,
+    };
     if !github::can_write(&permission) {
         bail!(
             "{repo} is read-only for you ({permission}), so no issue is made there; \
@@ -306,11 +523,16 @@ pub(crate) fn with_issue(prompt: &str, linked: &LinkedIssue) -> Result<String> {
 
 /// The project whose profiles `--agent` is looked up in: `--project`, else
 /// the parent's, which a task made under it defaults to.
-fn profile_project(app: &App, caller: &Caller, args: &NewTaskArgs) -> Option<String> {
+fn profile_project(
+    app: &App,
+    caller: &Caller,
+    args: &NewTaskArgs,
+    d: &Delegation,
+) -> Option<String> {
     if let Some(project) = args.project {
         return Some(project.to_string());
     }
-    let parent = match (caller, &args.delegation.parent) {
+    let parent = match (caller, &d.parent) {
         (_, Some(key)) => tasks::find(app, key).ok(),
         (Caller::Node(node), None) => Some(node.clone()),
         _ => None,
@@ -1906,6 +2128,86 @@ pub(crate) fn warn_all(warnings: &[String]) {
 mod tests {
     use super::*;
     use crate::harness::AgentMessage;
+
+    fn above(number: u64) -> github::ParentIssue {
+        github::ParentIssue {
+            number,
+            repository_url: "https://api.github.com/repos/acme/widget".into(),
+        }
+    }
+
+    /// Under the assistant: planner `m` with child `c`, and `x` beside `m`.
+    /// `c` holds acme/widget#1, `x` #2, and archived `old` #3.
+    fn up_lab() -> (tempfile::TempDir, App, TaskRecord) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let app = App {
+            config: crate::config::load_or_create(&home).unwrap(),
+            db: crate::db::Database::open(&crate::config::index_path(&home)).unwrap(),
+            new_home: None,
+            home,
+        };
+        let root = crate::assistant::ensure(&app).unwrap();
+        let add = |slug: &str, parent: &TaskRecord, state: TaskState| {
+            let task = TaskRecord {
+                id: format!("{slug}-id"),
+                slug: slug.into(),
+                name: slug.into(),
+                project: None,
+                kind: TaskKind::Work,
+                state,
+                created_at: 1,
+                last_activity: 1,
+                parent_id: Some(parent.id.clone()),
+                placement: crate::placement::Placement::Local,
+                run_state: crate::db::tasks::RunState::Run,
+                run_state_by: None,
+                max_children: None,
+            };
+            app.db.insert_task(&task).unwrap();
+            task
+        };
+        let m = add("m", &root, TaskState::Active);
+        let c = add("c", &m, TaskState::Active);
+        let x = add("x", &root, TaskState::Active);
+        let old = add("old", &root, TaskState::Archived);
+        for (task, number) in [(&c, 1), (&x, 2), (&old, 3)] {
+            let mut row = issues::row_of(
+                "github.com/acme/widget",
+                &serde_json::from_str(&format!(
+                    r#"{{"id":{number},"number":{number},"title":"t","state":"open","html_url":"u"}}"#
+                ))
+                .unwrap(),
+                None,
+            );
+            row.number = number;
+            app.db.link_issue(&task.id, &row).unwrap();
+        }
+        (dir, app, m)
+    }
+
+    #[test]
+    fn a_sub_issue_goes_under_its_parents_task_only_within_the_creators_reach() {
+        let (_dir, app, m) = up_lab();
+        let by = |caller: &Caller, n: u64, explicit: Option<&str>| {
+            up_parent(&app, caller, &above(n), explicit)
+        };
+        // The user and the assistant may place it anywhere.
+        for caller in [Caller::User, Caller::Root] {
+            assert_eq!(by(&caller, 1, None).as_deref(), Some("c"));
+            assert_eq!(by(&caller, 2, None).as_deref(), Some("x"));
+        }
+        // A planner only below itself.
+        let planner = Caller::Node(m);
+        assert_eq!(by(&planner, 1, None).as_deref(), Some("c"));
+        assert_eq!(by(&planner, 2, None), None, "x is outside m's subtree");
+        // Only a live holder counts, and none at all is none.
+        assert_eq!(by(&Caller::User, 3, None), None);
+        assert_eq!(by(&Caller::User, 9, None), None);
+        // An explicit --parent wins, said or not.
+        assert_eq!(by(&Caller::User, 1, Some("x")), None);
+        assert_eq!(by(&Caller::User, 1, Some("c")), None);
+    }
 
     #[test]
     fn a_profile_budget_mode_applies_unless_the_flag_names_one() {

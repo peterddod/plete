@@ -149,6 +149,20 @@ impl Database {
         live_holder_in(&self.conn(), repo_id, number, "")
     }
 
+    /// The id of the live task holding `repo_id#number`, if one does.
+    pub fn live_task_id_for_issue(&self, repo_id: &str, number: u64) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT t.id FROM task_issues i JOIN tasks t ON t.id = i.task_id
+                 WHERE i.repo_id = ?1 AND i.number = ?2 AND t.state <> 'archived'
+                 ORDER BY t.created_at LIMIT 1",
+                params![repo_id, number as i64],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     /// Record what a read of `task_id`'s issue found. `etag` is kept when
     /// `None` is given, so a read that brings none does not lose it.
     pub fn update_issue_state(

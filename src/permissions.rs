@@ -1041,6 +1041,17 @@ pub fn refusal(capability: &str, allow: &[String], config_path: &Path) -> Option
     Some(message)
 }
 
+/// Whether `caller` holds `issue.create`, for a step that is skipped with a
+/// note rather than refused (the user always does).
+pub fn may_create_issues(app: &App, caller: &Caller) -> bool {
+    match caller {
+        Caller::User => true,
+        Caller::Root => root_list(app).contains(&"issue.create"),
+        Caller::Node(node) => effective(app, node).is_ok_and(|held| held.contains(&"issue.create")),
+        Caller::Review(_) => false,
+    }
+}
+
 /// Check that `caller` may create issues on GitHub (`issue.create`; the user
 /// always may), `action` saying what: the refusal as an error, logged for the
 /// assistant. Returns the action to [`Authorized::record`] once it has run.
