@@ -468,7 +468,7 @@ pub enum TaskCommands {
         /// Link the task to a GitHub issue: `--issue 12` (in the first
         /// --repo), `o/r#12` or its URL links one that exists, writing nothing
         /// to GitHub; a bare `--issue` (after the name) makes one in the first
-        /// --repo, assigned to you and labelled `plete`, and needs the
+        /// --repo, assigned to you (plete never makes or applies labels), and needs the
         /// `issue.create` capability. The issue's title, body and labels go
         /// into the brief as untrusted data, the branch defaults to
         /// `<number>-<name>`, and the agent is told to put `Closes o/r#12` in
