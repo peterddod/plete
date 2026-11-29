@@ -170,6 +170,9 @@ enum Reading {
     /// A pull request was merged or closed (or reopened): GitHub has to be
     /// asked which.
     StateChange,
+    /// An issue was closed or reopened: not an event, but what a task linked
+    /// to it shows ([`sync_issues`]).
+    IssueState,
     Ignore,
 }
 
@@ -183,6 +186,7 @@ fn read_reason(reason: &str, subject_type: &str, title: &str) -> Reading {
             Reading::Kind(EventKind::Comment)
         }
         "state_change" if subject_type == "PullRequest" => Reading::StateChange,
+        "state_change" if subject_type == "Issue" => Reading::IssueState,
         "ci_activity" => {
             let title = title.to_ascii_lowercase();
             if title.contains("fail") || title.contains("cancel") {
@@ -412,6 +416,9 @@ pub struct Polled {
     /// The PRs' checks and the projects were polled too, not only the
     /// notifications.
     pub broad: bool,
+    /// `(owner/repo, number)` of each issue a notification says changed
+    /// state: no event, for [`sync_issues`] to look at.
+    pub issue_changes: Vec<(String, u64)>,
 }
 
 /// A timer fires a little early now and then, and times are whole seconds:
@@ -556,6 +563,13 @@ pub fn poll(
                     }
                     Reading::Kind(kind) => kind,
                     Reading::Ignore => continue,
+                    Reading::IssueState => {
+                        if let Some(number) = n.subject.url.as_deref().and_then(subject_number) {
+                            out.issue_changes
+                                .push((n.repository.full_name.clone(), number));
+                        }
+                        continue;
+                    }
                     Reading::StateChange => {
                         let event = notification_event(n, EventKind::PrClosed, now);
                         let Some(number) = event.number else {
@@ -1582,6 +1596,9 @@ pub fn run_once(app: &App, due: bool) -> Result<()> {
     let path = config::watch_state_path(&app.home);
     let mut state = load_state(&path);
     let polled = poll(&Gh { dir: &app.home }, &watch, &mut state, now, due);
+    for warning in sync_issues(app, &polled.events, &polled.issue_changes) {
+        eprintln!("plete: warning: {warning}");
+    }
     let sent = dispatch(app, &app.config.assistant.rules, &polled.events);
     tell_stuck_ci(app, &polled.events, &state);
     state.last_run = Some(now_secs());
@@ -1662,6 +1679,45 @@ pub fn run_once(app: &App, due: bool) -> Result<()> {
     let mut errors = polled.errors;
     errors.dedup();
     bail!("could not ask GitHub about {}", errors.join("; "))
+}
+
+/// Bring the issue a live task holds up to date when GitHub says it changed:
+/// an issue notification of kind `state_change` (`changes`), or a PR of a
+/// task that was merged or closed in `events` (its `Closes` may have closed
+/// the issue). One read each, forced past the 10-minute throttle; a failure
+/// is a warning, never an error, and the poll goes on. No assistant event.
+pub fn sync_issues(app: &App, events: &[Event], changes: &[(String, u64)]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut task_ids: Vec<String> = Vec::new();
+    for (repo, number) in changes {
+        match app
+            .db
+            .live_task_id_for_issue(&format!("github.com/{repo}"), *number)
+        {
+            Ok(Some(id)) => task_ids.push(id),
+            Ok(None) => {}
+            Err(e) => warnings.push(format!("{repo}#{number}: {e:#}")),
+        }
+    }
+    for event in events
+        .iter()
+        .filter(|e| matches!(e.kind, EventKind::PrMerged | EventKind::PrClosed))
+    {
+        match owning_task(app, event) {
+            Ok(Some(task)) => task_ids.push(task.id),
+            Ok(None) => {}
+            Err(e) => warnings.push(format!("{}: {e:#}", event.place())),
+        }
+    }
+    task_ids.dedup();
+    let mut done = BTreeSet::new();
+    for id in task_ids.into_iter().filter(|id| done.insert(id.clone())) {
+        // Only a task with an issue costs a call.
+        if let Err(e) = crate::issues::refresh(app, &id, true) {
+            warnings.push(format!("could not read the issue of task {id}: {e:#}"));
+        }
+    }
+    warnings
 }
 
 /// What a poll did, in a line.
@@ -2187,6 +2243,172 @@ mod tests {
 
     fn kinds(events: &[Event]) -> Vec<(EventKind, Option<u64>)> {
         events.iter().map(|e| (e.kind, e.number)).collect()
+    }
+
+    #[test]
+    fn an_issue_state_change_is_told_to_the_sync_and_is_no_event() {
+        let fake = Fake::default();
+        fake.notifications.borrow_mut().extend([
+            changed("issue_state.json", "Sat, 10 Oct 2026 12:10:00 GMT"),
+            changed("empty.json", "Sat, 10 Oct 2026 12:00:00 GMT"),
+        ]);
+        let watch = WatchConfig::default();
+        let mut state = WatchState::default();
+        poll(&fake, &watch, &mut state, 1000, true);
+        let second = poll(&fake, &watch, &mut state, 2000, true);
+        assert!(second.events.is_empty(), "{:?}", second.events);
+        assert!(second.errors.is_empty(), "{:?}", second.errors);
+        assert_eq!(second.issue_changes, [("acme/api".to_string(), 12)]);
+    }
+
+    fn sync_app() -> (tempfile::TempDir, App) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let app = App {
+            config: crate::config::load_or_create(&home).unwrap(),
+            db: crate::db::Database::open(&crate::config::index_path(&home)).unwrap(),
+            new_home: None,
+            home,
+        };
+        (dir, app)
+    }
+
+    /// A live task `slug` holding acme/api#12 (open), with PR 42 recorded.
+    fn issue_task(app: &App, slug: &str, state: TaskState) {
+        let task = TaskRecord {
+            id: format!("{slug}-id"),
+            slug: slug.into(),
+            name: slug.into(),
+            project: None,
+            kind: crate::db::tasks::TaskKind::Work,
+            state,
+            created_at: 1,
+            last_activity: 1,
+            parent_id: None,
+            placement: crate::placement::Placement::Local,
+            run_state: crate::db::tasks::RunState::Run,
+            run_state_by: None,
+            max_children: None,
+        };
+        app.db.insert_task(&task).unwrap();
+        app.db
+            .link_issue(
+                &task.id,
+                &crate::db::issues::IssueRow {
+                    repo_id: "github.com/acme/api".into(),
+                    number: 12,
+                    issue_id: 9012,
+                    url: "https://github.com/acme/api/issues/12".into(),
+                    title: "Widen".into(),
+                    state: "open".into(),
+                    state_reason: None,
+                    // Fresh: only a forced read asks GitHub.
+                    checked_at: now_secs(),
+                    etag: None,
+                    created_by_plete: false,
+                },
+            )
+            .unwrap();
+    }
+
+    const CLOSED_12: &str = "HTTP/2.0 200 OK\n\n{\"id\":9012,\"number\":12,\"title\":\"Widen\",\"state\":\"closed\",\"state_reason\":\"completed\",\"html_url\":\"https://github.com/acme/api/issues/12\"}";
+
+    fn with_gh<T>(
+        fake: crate::fake_gh::FakeGh,
+        f: impl FnOnce(&crate::fake_gh::Installed) -> T,
+    ) -> T {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = fake.install(dir.path());
+        github::GH_PROGRAM.with(|p| *p.borrow_mut() = Some(gh.program()));
+        let out = f(&gh);
+        github::GH_PROGRAM.with(|p| *p.borrow_mut() = None);
+        out
+    }
+
+    #[test]
+    fn a_state_change_refreshes_the_issue_a_live_task_holds_and_no_other() {
+        let (_dir, app) = sync_app();
+        issue_task(&app, "t", TaskState::Active);
+        let fake =
+            crate::fake_gh::FakeGh::new().on("api --include repos/acme/api/issues/12", CLOSED_12);
+        with_gh(fake, |gh| {
+            // An issue nobody holds, and one in another repo: no call.
+            let warnings = sync_issues(
+                &app,
+                &[],
+                &[("acme/api".into(), 99), ("acme/web".into(), 12)],
+            );
+            assert!(
+                warnings.is_empty() && gh.calls().is_empty(),
+                "{:?}",
+                gh.calls()
+            );
+            // The held one, whatever the case of its repo: one read, then closed.
+            let warnings = sync_issues(&app, &[], &[("Acme/API".into(), 12)]);
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!(gh.calls(), ["api --include repos/acme/api/issues/12"]);
+            assert!(gh.writes().is_empty());
+        });
+        let row = app.db.task_issue("t-id").unwrap().unwrap();
+        assert_eq!(
+            (row.state.as_str(), row.state_reason.as_deref()),
+            ("closed", Some("completed"))
+        );
+    }
+
+    #[test]
+    fn an_archived_holder_is_not_refreshed() {
+        let (_dir, app) = sync_app();
+        issue_task(&app, "t", TaskState::Archived);
+        with_gh(crate::fake_gh::FakeGh::new(), |gh| {
+            assert!(sync_issues(&app, &[], &[("acme/api".into(), 12)]).is_empty());
+            assert!(gh.calls().is_empty());
+        });
+    }
+
+    #[test]
+    fn a_merged_pr_refreshes_its_tasks_issue_once_and_a_failure_does_not_stop_the_poll() {
+        let (_dir, app) = sync_app();
+        issue_task(&app, "t", TaskState::Active);
+        app.db
+            .upsert_task_pr(&crate::db::tasks::TaskPrRecord {
+                task_id: "t-id".into(),
+                repo_id: "github.com/acme/api".into(),
+                number: 42,
+                title: "pr".into(),
+                url: "u".into(),
+                state: "open".into(),
+                is_draft: false,
+                additions: 0,
+                deletions: 0,
+                updated_at: "2026-10-10T00:00:00Z".into(),
+            })
+            .unwrap();
+        let merged = |number| Event {
+            number: Some(number),
+            ..event(EventKind::PrMerged, "acme/api")
+        };
+        let fake =
+            crate::fake_gh::FakeGh::new().on("api --include repos/acme/api/issues/12", CLOSED_12);
+        with_gh(fake, |gh| {
+            // A PR of no task costs nothing; the task's own, and told twice, one call.
+            let events = [merged(7), merged(42), merged(42)];
+            assert!(sync_issues(&app, &events, &[]).is_empty());
+            assert_eq!(gh.calls().len(), 1, "{:?}", gh.calls());
+        });
+        assert!(app.db.task_issue("t-id").unwrap().unwrap().closed());
+        // gh failing: a warning, no panic, the cache kept.
+        let (_dir2, app2) = sync_app();
+        issue_task(&app2, "t", TaskState::Active);
+        with_gh(
+            crate::fake_gh::FakeGh::new().fail("api *", "gh: offline"),
+            |_| {
+                let warnings = sync_issues(&app2, &[], &[("acme/api".into(), 12)]);
+                assert_eq!(warnings.len(), 1, "{warnings:?}");
+                assert!(warnings[0].contains("offline"), "{warnings:?}");
+            },
+        );
+        assert!(!app2.db.task_issue("t-id").unwrap().unwrap().closed());
     }
 
     #[test]
@@ -3007,7 +3229,8 @@ mod tests {
             Kind(EventKind::Comment)
         );
         assert_eq!(read_reason("state_change", "PullRequest", ""), StateChange);
-        assert_eq!(read_reason("state_change", "Issue", ""), Ignore);
+        assert_eq!(read_reason("state_change", "Issue", ""), IssueState);
+        assert_eq!(read_reason("state_change", "Commit", ""), Ignore);
         assert_eq!(
             read_reason(
                 "ci_activity",

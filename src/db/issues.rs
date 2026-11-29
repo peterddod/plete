@@ -75,7 +75,8 @@ pub fn live_holder_in(
     Ok(conn
         .query_row(
             "SELECT t.slug FROM task_issues i JOIN tasks t ON t.id = i.task_id
-             WHERE i.repo_id = ?1 AND i.number = ?2 AND t.state <> 'archived' AND t.id <> ?3
+             WHERE i.repo_id = ?1 COLLATE NOCASE AND i.number = ?2 AND t.state <> 'archived'
+               AND t.id <> ?3
              ORDER BY t.created_at LIMIT 1",
             params![repo_id, number as i64, except],
             |row| row.get(0),
@@ -155,7 +156,7 @@ impl Database {
             .conn()
             .query_row(
                 "SELECT t.id FROM task_issues i JOIN tasks t ON t.id = i.task_id
-                 WHERE i.repo_id = ?1 AND i.number = ?2 AND t.state <> 'archived'
+                 WHERE i.repo_id = ?1 COLLATE NOCASE AND i.number = ?2 AND t.state <> 'archived'
                  ORDER BY t.created_at LIMIT 1",
                 params![repo_id, number as i64],
                 |row| row.get(0),
