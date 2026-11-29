@@ -9,11 +9,14 @@ mod config;
 mod context;
 mod db;
 mod env;
+#[cfg(test)]
+mod fake_gh;
 mod git;
 mod github;
 mod harness;
 mod identity;
 mod instructions;
+mod issues;
 mod link;
 mod manager;
 mod messages;
