@@ -475,6 +475,12 @@ pub enum TaskCommands {
         /// its PR. One live task holds an issue
         #[arg(long, value_name = "ISSUE", num_args = 0..=1, default_missing_value = "")]
         issue: Option<String>,
+        /// Under a task linked to an issue, make no sub-issue for this one
+        /// (by default one is made and attached when the task has a --repo,
+        /// you hold `issue.create`, the repository is writable and under the
+        /// same owner)
+        #[arg(long, conflicts_with = "issue")]
+        no_issue: bool,
         /// Start the task's agent straight away, with this as its first prompt
         #[arg(long, allow_hyphen_values = true)]
         prompt: Option<String>,

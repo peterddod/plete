@@ -551,6 +551,60 @@ pub fn issue_read(dir: &Path, repo: &str, number: u64, etag: Option<&str>) -> Re
     }
 }
 
+/// An issue's parent, as `GET …/issues/n/parent` gives it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ParentIssue {
+    pub number: u64,
+    /// `https://api.github.com/repos/o/r`: where the parent is, which need not
+    /// be the child's repository.
+    pub repository_url: String,
+}
+
+impl ParentIssue {
+    /// `github.com/o/r`, as plete names a repository.
+    pub fn repo_id(&self) -> Option<String> {
+        let repo = self.repository_url.split("/repos/").nth(1)?;
+        Some(format!("github.com/{}", repo.trim_end_matches('/')))
+    }
+}
+
+/// The issue above issue `number` of `repo`, if it has one: a 404 is none.
+pub fn issue_parent(dir: &Path, repo: &str, number: u64) -> Result<Option<ParentIssue>> {
+    let output = gh(
+        dir,
+        &["api", &format!("repos/{repo}/issues/{number}/parent")],
+    )?;
+    if !output.status.success() {
+        let why = gh_error(&output);
+        if why.contains("404") || why.contains("Not Found") {
+            return Ok(None);
+        }
+        bail!("{why}");
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(Some(
+        serde_json::from_str(&text).context("parse the parent issue")?,
+    ))
+}
+
+/// Make the issue whose REST id is `sub_issue_id` a sub-issue of issue
+/// `parent` in `repo`. GitHub's refusals (it has a parent already, the limits
+/// of 100 sub-issues and 8 levels) come back as the error.
+pub fn attach_sub_issue(dir: &Path, repo: &str, parent: u64, sub_issue_id: i64) -> Result<()> {
+    gh_ok(
+        dir,
+        &[
+            "api",
+            "-X",
+            "POST",
+            &format!("repos/{repo}/issues/{parent}/sub_issues"),
+            "-F",
+            &format!("sub_issue_id={sub_issue_id}"),
+        ],
+    )
+    .map(|_| ())
+}
+
 /// What the signed-in user may do in `repo` (`owner/name`): `ADMIN`,
 /// `MAINTAIN`, `WRITE`, `TRIAGE`, `READ`.
 pub fn repo_permission(dir: &Path, repo: &str) -> Result<String> {
@@ -1787,6 +1841,68 @@ pub fn parse_pr_number(text: &str) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn with_fake<T>(
+        fake: crate::fake_gh::FakeGh,
+        f: impl FnOnce(&crate::fake_gh::Installed) -> T,
+    ) -> T {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = fake.install(dir.path());
+        GH_PROGRAM.with(|p| *p.borrow_mut() = Some(gh.program()));
+        let out = f(&gh);
+        GH_PROGRAM.with(|p| *p.borrow_mut() = None);
+        out
+    }
+
+    #[test]
+    fn an_issues_parent_is_read_in_one_call_and_a_404_is_none() {
+        let parent =
+            r#"{"id":1,"number":12,"repository_url":"https://api.github.com/repos/acme/widget"}"#;
+        let fake = crate::fake_gh::FakeGh::new()
+            .on("api repos/o/r/issues/1/parent", parent)
+            .rule(
+                "api repos/o/r/issues/2/parent",
+                1,
+                "",
+                "gh: Not Found (HTTP 404)",
+            )
+            .fail(
+                "api repos/o/r/issues/3/parent",
+                "gh: Server Error (HTTP 500)",
+            );
+        with_fake(fake, |gh| {
+            let found = issue_parent(Path::new("."), "o/r", 1).unwrap().unwrap();
+            assert_eq!(found.number, 12);
+            assert_eq!(found.repo_id().as_deref(), Some("github.com/acme/widget"));
+            assert!(issue_parent(Path::new("."), "o/r", 2).unwrap().is_none());
+            let e = issue_parent(Path::new("."), "o/r", 3)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("500"), "{e}");
+            assert_eq!(gh.calls().len(), 3);
+            assert!(gh.writes().is_empty());
+        });
+    }
+
+    #[test]
+    fn attaching_a_sub_issue_posts_the_rest_id_and_surfaces_githubs_refusal() {
+        let fake = crate::fake_gh::FakeGh::new()
+            .on(
+                "api -X POST repos/o/r/issues/12/sub_issues -F sub_issue_id=77",
+                "{}",
+            )
+            .fail(
+                "api -X POST repos/o/r/issues/12/sub_issues -F sub_issue_id=78",
+                "gh: Issue already has a parent (HTTP 422)",
+            );
+        with_fake(fake, |gh| {
+            attach_sub_issue(Path::new("."), "o/r", 12, 77).unwrap();
+            let e = attach_sub_issue(Path::new("."), "o/r", 12, 78)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("already has a parent"), "{e}");
+            assert_eq!(gh.calls().len(), 2);
+        });
+    }
 
     fn pr(cross: bool) -> PullRequest {
         PullRequest {

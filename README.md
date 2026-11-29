@@ -1146,6 +1146,20 @@ one it is refused with that reason and no task is made, and linking an existing 
 closed). plete never creates or applies GitHub labels; an issue it made is marked in its own index
 (`created_by_plete`), which `task show` ("created by plete") and `task show --json` report.
 
+**Sub-issues and sub-tasks.** The issue tree and the task tree follow each other.
+
+- *Down.* `plete task new <name> --repo R --parent P` where P is linked to an issue makes a sub-issue of it
+  (made as above, attached with the sub-issues API, the task linked to it) when the task has a `--repo`, the
+  creator holds `issue.create`, the repository is writable and under the same owner as P's issue (GitHub allows
+  sub-issues within an owner only). When any of that fails the task is made unlinked and one `plete: note:` line says
+  which; it is never an error. `--no-issue` opts out. `--issue 15` (an existing issue) under a linked parent
+  attaches it the same way when it has no parent yet. If attaching fails (the 100-sub-issue and 8-level limits, an
+  issue that has a parent) the task stays linked and a note says so.
+- *Up.* Linking an issue (`--issue 15`) reads its parent issue (one `GET …/issues/15/parent`). If a live task holds
+  that parent issue and you may make a task under it (you, or the assistant: any; a planner: one in its own
+  subtree), the new task reports to it, with the grant and budget a task under it has. Otherwise, or with an explicit
+  `--parent`, it is made as it would be without the link, with a note when that was why.
+
 ### Messaging an agent
 
 ```bash

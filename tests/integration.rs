@@ -18910,6 +18910,12 @@ impl IssueLab {
                 .on("api repos/acme/widget/issues/12", ISSUE_12)
                 .on("api repos/acme/widget/issues/13", &closed)
                 .on("api repos/acme/widget/issues/14", &pull)
+                .rule(
+                    "api repos/acme/widget/issues/*/parent",
+                    1,
+                    "",
+                    "gh: Not Found (HTTP 404)",
+                )
                 .fail(
                     "api repos/acme/widget/issues/99",
                     "gh: Not Found (HTTP 404)",
@@ -18978,10 +18984,14 @@ fn an_issue_is_linked_by_number_url_or_name_and_nothing_is_written() {
             show.contains("\nhttps://github.com/acme/widget/issues/12\n"),
             "{show}"
         );
-        // One read, no writes; showing it again within ten minutes asks nothing.
+        // The issue and what it is under, no writes; showing it again within
+        // ten minutes asks nothing.
         assert_eq!(
             lab.gh.calls(),
-            ["api repos/acme/widget/issues/12"],
+            [
+                "api repos/acme/widget/issues/12",
+                "api repos/acme/widget/issues/12/parent"
+            ],
             "{spec}"
         );
         assert!(lab.gh.writes().is_empty());
@@ -19131,7 +19141,13 @@ fn create_lab(permission: &str) -> IssueLab {
             )
             .on("api user --jq .login", "ada\n")
             .on("api -X POST repos/acme/widget/issues *", ISSUE_20)
-            .on("api repos/acme/widget/issues/12", ISSUE_12),
+            .on("api repos/acme/widget/issues/12", ISSUE_12)
+            .rule(
+                "api repos/acme/widget/issues/*/parent",
+                1,
+                "",
+                "gh: Not Found (HTTP 404)",
+            ),
     )
 }
 
@@ -19231,7 +19247,10 @@ fn a_read_only_repo_makes_no_issue_and_no_task_but_still_links() {
         assert!(lab.gh.writes().is_empty(), "{:?}", lab.gh.calls());
         assert_eq!(
             lab.gh.calls()[before..],
-            ["api repos/acme/widget/issues/12"],
+            [
+                "api repos/acme/widget/issues/12",
+                "api repos/acme/widget/issues/12/parent"
+            ],
             "{permission}"
         );
     }
@@ -19298,4 +19317,293 @@ fn a_task_that_fails_after_its_issue_was_made_names_the_issue() {
         .calls()
         .iter()
         .all(|c| !c.contains("close") && !c.contains("PATCH")));
+}
+
+// ---- sub-issues and sub-tasks ----
+
+const ISSUE_5_OTHER: &str = r#"{"id":9005,"number":5,"title":"Elsewhere","body":"","state":"open","state_reason":null,"labels":[],"user":{"login":"ada"},"html_url":"https://github.com/other/widget/issues/5"}"#;
+const ISSUE_15: &str = r#"{"id":9015,"number":15,"title":"A part","body":"p","state":"open","state_reason":null,"labels":[],"user":{"login":"ada"},"html_url":"https://github.com/acme/widget/issues/15"}"#;
+/// What `GET …/issues/15/parent` answers when issue 12 is its parent.
+const PARENT_IS_12: &str =
+    r#"{"id":9012,"number":12,"repository_url":"https://api.github.com/repos/acme/widget"}"#;
+
+fn sub_lab(permission: &str, parent_of_15: Option<&str>) -> IssueLab {
+    let fake = fake_gh::FakeGh::new()
+        .on("api -X POST repos/acme/widget/issues/12/sub_issues *", "{}")
+        .on(
+            "repo view acme/widget --json viewerPermission",
+            &format!("{{\"viewerPermission\":\"{permission}\"}}"),
+        )
+        .on("api user --jq .login", "ada\n")
+        .on("api -X POST repos/acme/widget/issues *", ISSUE_20)
+        .on("api repos/acme/widget/issues/12", ISSUE_12)
+        .on("api repos/acme/widget/issues/15", ISSUE_15)
+        .on("api repos/other/widget/issues/5", ISSUE_5_OTHER);
+    let fake = match parent_of_15 {
+        Some(json) => fake.on("api repos/acme/widget/issues/15/parent", json),
+        None => fake.rule(
+            "api repos/acme/widget/issues/15/parent",
+            1,
+            "",
+            "gh: Not Found (HTTP 404)",
+        ),
+    };
+    IssueLab::new(fake)
+}
+
+/// The parent task `p`, linked to acme/widget#12, under the assistant.
+fn linked_parent(lab: &IssueLab, issue: &str) {
+    succeeded(&lab.plete(&[
+        "task",
+        "new",
+        "p",
+        "--repo",
+        "widget",
+        "--issue",
+        issue,
+        "--parent",
+        "assistant",
+        "--goal",
+        "g",
+    ]));
+}
+
+fn attaches(lab: &IssueLab) -> Vec<String> {
+    lab.gh
+        .calls()
+        .into_iter()
+        .filter(|c| c.contains("sub_issues"))
+        .collect()
+}
+
+#[test]
+fn a_task_under_a_linked_parent_gets_a_sub_issue_attached() {
+    let lab = sub_lab("WRITE", None);
+    linked_parent(&lab, "12");
+    let before = lab.gh.calls().len();
+    let output = lab.plete(&[
+        "task", "new", "kid", "--repo", "widget", "--parent", "p", "--goal", "g",
+    ]);
+    succeeded(&output);
+    let calls = lab.gh.calls()[before..].to_vec();
+    assert_eq!(calls.len(), 4, "{calls:?}");
+    assert!(
+        calls[2].starts_with("api -X POST repos/acme/widget/issues -f title=kid"),
+        "{calls:?}"
+    );
+    assert_eq!(
+        calls[3],
+        "api -X POST repos/acme/widget/issues/12/sub_issues -F sub_issue_id=9020"
+    );
+    assert!(calls.iter().all(|c| !c.contains("label")));
+    let kid = stdout_of(&lab.plete(&["task", "show", "kid"]));
+    assert!(
+        kid.contains("issue acme/widget#20") && kid.contains("created by plete"),
+        "{kid}"
+    );
+    assert!(stderr_of(&output).contains("acme/widget#20 is a sub-issue of acme/widget#12"));
+}
+
+#[test]
+fn each_missing_condition_makes_the_task_unlinked_with_one_note_and_no_write() {
+    // (lab permission, extra args, the words of the note)
+    let cases: [(&str, &[&str], &str); 3] = [
+        ("WRITE", &["--no-issue"], ""),
+        ("READ", &[], "read-only"),
+        ("WRITE", &[], "no --repo"),
+    ];
+    for (permission, extra, why) in cases {
+        let lab = sub_lab(permission, None);
+        linked_parent(&lab, "12");
+        let before = lab.gh.calls().len();
+        let mut args = vec!["task", "new", "kid", "--parent", "p", "--goal", "g"];
+        if why != "no --repo" {
+            args.extend(["--repo", "widget"]);
+        }
+        args.extend(extra.iter().filter(|a| **a == "--no-issue"));
+        let output = lab.plete(&args);
+        succeeded(&output);
+        let err = stderr_of(&output);
+        assert!(lab.lab.home().join("tasks/kid").exists(), "{why}");
+        assert!(
+            lab.gh.calls()[before..]
+                .iter()
+                .all(|c| !c.contains("-X POST")),
+            "{why}: {:?}",
+            lab.gh.calls()
+        );
+        let shown = stdout_of(&lab.plete(&["task", "show", "kid"]));
+        assert!(!shown.contains("\nissue "), "{why}: {shown}");
+        if why.is_empty() {
+            assert!(!err.contains("note:"), "{err}");
+            assert_eq!(lab.gh.calls().len(), before, "--no-issue asks nothing");
+        } else {
+            assert_eq!(err.matches("note:").count(), 1, "{why}: {err}");
+            assert!(err.contains(why), "{why}: {err}");
+        }
+    }
+}
+
+#[test]
+fn a_parent_in_another_owner_gets_no_sub_issue() {
+    let lab = sub_lab("WRITE", None);
+    linked_parent(&lab, "other/widget#5");
+    let before = lab.gh.calls().len();
+    let output = lab.plete(&[
+        "task", "new", "kid", "--repo", "widget", "--parent", "p", "--goal", "g",
+    ]);
+    succeeded(&output);
+    assert!(
+        stderr_of(&output).contains("another owner"),
+        "{}",
+        stderr_of(&output)
+    );
+    assert!(lab.gh.calls()[before..].iter().all(|c| !c.contains("POST")));
+}
+
+#[test]
+fn no_issue_and_issue_conflict() {
+    let lab = sub_lab("WRITE", None);
+    let output = lab.plete(&[
+        "task",
+        "new",
+        "x",
+        "--repo",
+        "widget",
+        "--issue",
+        "12",
+        "--no-issue",
+    ]);
+    assert!(!output.status.success());
+    assert!(lab.gh.calls().is_empty());
+}
+
+#[test]
+fn an_existing_issue_without_a_parent_is_attached_under_the_parents() {
+    let lab = sub_lab("WRITE", None);
+    linked_parent(&lab, "12");
+    let output = lab.plete(&[
+        "task", "new", "kid", "--repo", "widget", "--issue", "15", "--parent", "p", "--goal", "g",
+    ]);
+    succeeded(&output);
+    assert_eq!(
+        attaches(&lab),
+        ["api -X POST repos/acme/widget/issues/12/sub_issues -F sub_issue_id=9015"]
+    );
+    // No issue made: only the link read, the parent read, the permission read.
+    assert!(lab.gh.calls().iter().all(|c| !c.contains("repo/issues -f")));
+}
+
+#[test]
+fn a_failed_attach_leaves_the_task_linked_with_a_note() {
+    let fake = fake_gh::FakeGh::new()
+        .fail(
+            "api -X POST repos/acme/widget/issues/12/sub_issues *",
+            "gh: Validation Failed: sub-issues may not be nested more than 8 deep (HTTP 422)",
+        )
+        .on(
+            "repo view acme/widget --json viewerPermission",
+            "{\"viewerPermission\":\"WRITE\"}",
+        )
+        .on("api repos/acme/widget/issues/12", ISSUE_12)
+        .on("api repos/acme/widget/issues/15", ISSUE_15)
+        .rule(
+            "api repos/acme/widget/issues/15/parent",
+            1,
+            "",
+            "gh: Not Found (HTTP 404)",
+        );
+    let lab = IssueLab::new(fake);
+    linked_parent(&lab, "12");
+    let output = lab.plete(&[
+        "task", "new", "kid", "--repo", "widget", "--issue", "15", "--parent", "p", "--goal", "g",
+    ]);
+    succeeded(&output);
+    let err = stderr_of(&output);
+    assert!(
+        err.contains("linked but not attached") && err.contains("8 deep"),
+        "{err}"
+    );
+    assert!(stdout_of(&lab.plete(&["task", "show", "kid"])).contains("issue acme/widget#15"));
+}
+
+#[test]
+fn an_issue_already_under_another_parent_is_not_attached_again() {
+    let other =
+        r#"{"id":1,"number":99,"repository_url":"https://api.github.com/repos/acme/widget"}"#;
+    let lab = sub_lab("WRITE", Some(other));
+    linked_parent(&lab, "12");
+    let output = lab.plete(&[
+        "task", "new", "kid", "--repo", "widget", "--issue", "15", "--parent", "p", "--goal", "g",
+    ]);
+    succeeded(&output);
+    assert!(attaches(&lab).is_empty());
+    assert!(
+        stderr_of(&output).contains("sub-issue of another issue"),
+        "{}",
+        stderr_of(&output)
+    );
+}
+
+#[test]
+fn linking_a_sub_issue_makes_its_task_a_child_of_the_parent_issues_task() {
+    let lab = sub_lab("WRITE", Some(PARENT_IS_12));
+    linked_parent(&lab, "12");
+    let output = lab.plete(&["task", "new", "kid", "--repo", "widget", "--issue", "15"]);
+    succeeded(&output);
+    assert!(
+        stderr_of(&output).contains("reports to"),
+        "{}",
+        stderr_of(&output)
+    );
+    let parent = stdout_of(&lab.plete(&["task", "show", "p"]));
+    assert!(parent.contains("- kid (work, active)"), "{parent}");
+    // Already attached: no write, and one parent read for it.
+    assert!(attaches(&lab).is_empty());
+    assert_eq!(
+        lab.gh
+            .calls()
+            .iter()
+            .filter(|c| c.ends_with("issues/15/parent"))
+            .count(),
+        1
+    );
+    assert!(lab.gh.writes().is_empty());
+}
+
+#[test]
+fn an_explicit_parent_wins_and_an_archived_parent_task_does_not_reparent() {
+    let lab = sub_lab("WRITE", Some(PARENT_IS_12));
+    linked_parent(&lab, "12");
+    succeeded(&lab.plete(&[
+        "task",
+        "new",
+        "other",
+        "--parent",
+        "assistant",
+        "--goal",
+        "g",
+    ]));
+    let output = lab.plete(&[
+        "task", "new", "kid", "--repo", "widget", "--issue", "15", "--parent", "other", "--goal",
+        "g",
+    ]);
+    succeeded(&output);
+    assert!(
+        stderr_of(&output).contains("--parent other wins"),
+        "{}",
+        stderr_of(&output)
+    );
+    assert!(stdout_of(&lab.plete(&["task", "show", "other"])).contains("- kid ("));
+    // The holder archived: the issue above has no live task.
+    succeeded(&lab.plete(&["task", "archive", "kid"]));
+    succeeded(&lab.plete(&["task", "archive", "p"]));
+    let output = lab.plete(&["task", "new", "late", "--repo", "widget", "--issue", "15"]);
+    succeeded(&output);
+    assert!(
+        !stderr_of(&output).contains("reports to"),
+        "{}",
+        stderr_of(&output)
+    );
+    assert!(stdout_of(&lab.plete(&["task", "ls"])).contains("late"));
 }
