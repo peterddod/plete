@@ -5,6 +5,7 @@
 
 use crate::profiles::{self, Profile};
 use std::io::{IsTerminal, Write};
+use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 
@@ -15,8 +16,11 @@ use crate::cli::Delegation;
 use crate::config::PrMode;
 use crate::context::App;
 use crate::db::anchors::AnchorKind;
+use crate::db::issues::IssueRow;
 use crate::db::tasks::{NotifyFlags, TaskKind, TaskRecord, TaskState, STARTED_BY_USER};
+use crate::github;
 use crate::identity;
+use crate::issues;
 use crate::manager::{self, run};
 use crate::messages::{self, Delivered, Inbox, Sender};
 use crate::permissions::{self, Caller, Target, Verb};
@@ -35,6 +39,8 @@ pub struct NewTaskArgs<'a> {
     pub project: Option<&'a str>,
     pub repos: &'a [String],
     pub branch: Option<&'a str>,
+    /// `--issue`: the issue to link, as typed.
+    pub issue: Option<&'a str>,
     pub prompt: Option<&'a str>,
     /// `--pr`: the task's own PR policy.
     pub pr: Option<PrMode>,
@@ -54,9 +60,27 @@ pub fn new(app: &App, args: &NewTaskArgs) -> Result<()> {
         .prompt
         .map(|prompt| from_sender(app, &caller, prompt).map(|(prompt, _)| prompt))
         .transpose()?;
+    // Read before anything is made: with no gh, or no such issue, nothing is.
+    let issue = args
+        .issue
+        .map(|spec| read_issue(app, args.repos, spec))
+        .transpose()?;
+    let prompt = match (prompt, &issue) {
+        (Some(prompt), Some(issue)) => Some(with_issue(&prompt, issue)?),
+        (prompt, _) => prompt,
+    };
     let prompt = match prompt.as_deref().map(messages::brief).transpose() {
         Ok(prompt) => prompt,
         Err(e) => bail!("--prompt: {e:#}"),
+    };
+    // On `<number>-<name>`, as GitHub's own branches for an issue are.
+    let default_branch = match (&issue, args.branch, args.repos.len()) {
+        (Some(issue), None, 1) => Some(format!(
+            "{}-{}",
+            issue.row.number,
+            tasks::slugify(args.name)
+        )),
+        _ => None,
     };
     let flags = notify_flags(app, &caller, d)?;
     let profile = match args.agent {
@@ -106,12 +130,26 @@ pub fn new(app: &App, args: &NewTaskArgs) -> Result<()> {
             name: args.name,
             project: args.project,
             repos: args.repos,
-            branch: args.branch,
+            branch: args.branch.or(default_branch.as_deref()),
             child: plan.as_ref().map(|plan| (&caller, plan)),
             inherit_project: true,
         },
     )?;
     warn_all(&created.warnings);
+    if let Some(issue) = &issue {
+        if let Err(e) = app.db.link_issue(&created.task.id, &issue.row) {
+            bail!(
+                "task {} was made, but not linked to {}: {e:#}",
+                created.task.slug,
+                issue.row.short()
+            );
+        }
+        eprintln!(
+            "plete: task {} is linked to {}",
+            created.task.name,
+            issue.row.short()
+        );
+    }
     if let Some(note) = plan
         .as_ref()
         .and_then(|plan| tasks::child_limit_note(app, plan, &created.task))
@@ -141,6 +179,60 @@ pub fn new(app: &App, args: &NewTaskArgs) -> Result<()> {
     match prompt {
         Some(prompt) => warmup::gate(app, &created.task, profile.as_ref(), args.cold, &prompt),
         None => Ok(()),
+    }
+}
+
+/// An issue read for `--issue`, and the fence it goes into the brief in.
+pub(crate) struct LinkedIssue {
+    row: IssueRow,
+    issue: github::Issue,
+}
+
+#[cfg(test)]
+impl LinkedIssue {
+    pub(crate) fn for_test(issue: github::Issue) -> Self {
+        Self {
+            row: issues::row_of("github.com/o/r", &issue, None),
+            issue,
+        }
+    }
+}
+
+/// Read the issue `spec` names, refusing before anything is made when a live
+/// task holds it, it is a pull request, or GitHub cannot be reached.
+fn read_issue(app: &App, repos: &[String], spec: &str) -> Result<LinkedIssue> {
+    let first = repos
+        .first()
+        .map(|r| tasks::repo_id_of(app, r))
+        .transpose()?;
+    let (repo_id, number) = issues::resolve(spec, first.as_deref())?;
+    let short = format!("{}#{number}", issues::gh_repo(&repo_id));
+    if let Some(holder) = app.db.live_task_for_issue(&repo_id, number)? {
+        bail!("{short} is already the issue of task {holder}; one live task holds an issue");
+    }
+    let issue = github::issue_view(Path::new("."), issues::gh_repo(&repo_id), number)
+        .map_err(|e| anyhow::anyhow!("could not read {short} from GitHub: {e:#}"))?;
+    if issue.pull_request.is_some() {
+        bail!("{short} is a pull request, not an issue");
+    }
+    Ok(LinkedIssue {
+        row: issues::row_of(&repo_id, &issue, None),
+        issue,
+    })
+}
+
+/// `prompt` and the issue's fence, the issue's body cut until the brief fits.
+pub(crate) fn with_issue(prompt: &str, linked: &LinkedIssue) -> Result<String> {
+    let mut cap = issues::BODY_MAX;
+    loop {
+        let text = format!(
+            "{prompt}\n\n{}",
+            issues::fence(&linked.row.repo_id, &linked.issue, cap)
+        );
+        if cap == 0 || messages::brief(&text).is_ok() {
+            return Ok(text);
+        }
+        cap /= 2;
     }
 }
 
@@ -987,8 +1079,8 @@ pub fn ls(app: &App, archived: bool) -> Result<()> {
     let tmux_ok = tmux::available();
     let names_for = names_for(app, &caller)?;
     println!(
-        "{:<28} {:<28} {:<10} {:<24} NAME",
-        "TASK", "WORKTREES", "ACTIVE", "STATUS"
+        "{:<28} {:<28} {:<10} {:<24} {:<7} NAME",
+        "TASK", "WORKTREES", "ACTIVE", "STATUS", "ISSUE"
     );
     let mut unanchored: Vec<String> = Vec::new();
     for (at, task) in list {
@@ -1018,11 +1110,12 @@ pub fn ls(app: &App, archived: bool) -> Result<()> {
         }
         let name = name.unwrap_or("-");
         println!(
-            "{:<28} {:<28} {:<10} {:<24} {name}{kind}",
+            "{:<28} {:<28} {:<10} {:<24} {:<7} {name}{kind}",
             task.slug,
             tasks::worktree_summary(&rows),
             agent::age_label(at),
             status,
+            issue_cell(app.db.task_issue(&task.id)?.as_ref()),
         );
     }
     let assistant_windows = match (&caller, tmux_ok, app.db.get_assistant_task()?) {
@@ -1038,6 +1131,16 @@ pub fn ls(app: &App, archived: bool) -> Result<()> {
         eprintln!("plete: {line}");
     }
     Ok(())
+}
+
+/// The `ISSUE` column of `plete task ls`: `#12`, with `✓` when it is closed
+/// on GitHub, blank for a task with none.
+fn issue_cell(issue: Option<&IssueRow>) -> String {
+    match issue {
+        Some(row) if row.closed() => format!("#{}✓", row.number),
+        Some(row) => format!("#{}", row.number),
+        None => String::new(),
+    }
 }
 
 /// What to tell of the agents running without plete knowing their process,
@@ -1588,6 +1691,7 @@ pub fn last(app: &App, name: &str, count: usize, json: bool) -> Result<()> {
             "task": task.slug,
             "name": shown_name(names_for.as_deref(), &task),
             "status": status,
+            "issue": app.db.task_issue(&task.id)?.map(|row| super::manager::IssueJson::of(&row)),
             "session": session,
             "end": turn.end,
             "ended_at": turn.at,
@@ -1601,6 +1705,10 @@ pub fn last(app: &App, name: &str, count: usize, json: bool) -> Result<()> {
         .map(|at| format!(" ({})", agent::age_label(at)))
         .unwrap_or_default();
     println!("task:      {} ({status})", task.slug);
+    super::manager::refresh_issue(app, &task);
+    if let Some(issue) = super::manager::issue_text(app, &caller, &task) {
+        print!("{}", issue.replacen("issue ", "issue:     ", 1));
+    }
     println!("session:   {session}");
     println!("last turn: {}{when}", printable(&turn.end.label()));
     if turn.messages.is_empty() {

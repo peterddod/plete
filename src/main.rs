@@ -9,11 +9,14 @@ mod config;
 mod context;
 mod db;
 mod env;
+#[cfg(test)]
+mod fake_gh;
 mod git;
 mod github;
 mod harness;
 mod identity;
 mod instructions;
+mod issues;
 mod link;
 mod manager;
 mod messages;
@@ -433,6 +436,7 @@ fn run(command: Option<Commands>, wake: Option<waiter::WakeEnv>) -> Result<()> {
                     project,
                     repos,
                     branch,
+                    issue,
                     prompt,
                     pr,
                     agent,
@@ -445,6 +449,7 @@ fn run(command: Option<Commands>, wake: Option<waiter::WakeEnv>) -> Result<()> {
                         project: project.as_deref(),
                         repos: &repos,
                         branch: branch.as_deref(),
+                        issue: issue.as_deref(),
                         prompt: prompt.as_deref(),
                         pr,
                         agent: agent.as_deref(),

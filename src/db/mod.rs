@@ -5,6 +5,7 @@ use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, TransactionBehavior};
 
 pub mod anchors;
+pub mod issues;
 pub mod reviews;
 pub mod tasks;
 
@@ -627,6 +628,28 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE task_budgets ADD COLUMN net_reported INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE task_budgets ADD COLUMN held INTEGER NOT NULL DEFAULT 0;
     UPDATE task_budgets SET base_secs = max_secs, base_turns = max_turns;
+    ",
+    // v20: the GitHub issue a task is linked to, at most one per task. Its
+    // own table, like v15 and v17. `repo_id` is the `github.com/o/r` form
+    // `task_prs` uses, with no foreign key: an issue may be in a repo that is
+    // not indexed. `issue_id` is GitHub's REST id, which the sub-issues API
+    // takes. `etag` is the last one the refresh saw. That no two live tasks
+    // hold one issue is kept by `link_issue`, as an index cannot see state.
+    "
+    CREATE TABLE task_issues (
+        task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+        repo_id TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        issue_id INTEGER NOT NULL,
+        url TEXT NOT NULL,
+        title TEXT NOT NULL DEFAULT '',
+        state TEXT NOT NULL DEFAULT 'open',
+        state_reason TEXT,
+        checked_at INTEGER NOT NULL DEFAULT 0,
+        etag TEXT,
+        created_by_plete INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX task_issues_issue ON task_issues(repo_id, number);
     ",
 ];
 
@@ -1939,9 +1962,9 @@ mod tests {
     #[test]
     fn an_index_before_the_budget_migration_gains_its_columns_after_a_backup() {
         // The budget columns are this entry of `MIGRATIONS` (its number is
-        // the only place it is written down), and the last.
+        // the only place it is written down).
         const BUDGET: usize = 19;
-        assert_eq!(MIGRATIONS.len(), BUDGET);
+        assert!(MIGRATIONS.len() >= BUDGET);
         let before = BUDGET - 1;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("index.db");
@@ -1965,7 +1988,7 @@ mod tests {
         }
         let db = Database::open(&path).unwrap();
         assert_eq!(db.schema_version().unwrap(), MIGRATIONS.len() as i64);
-        assert_eq!(db.schema_version().unwrap(), BUDGET as i64);
+        assert_eq!(db.schema_version().unwrap(), MIGRATIONS.len() as i64);
 
         let w = db.budget("w").unwrap().unwrap();
         assert_eq!(
@@ -2003,7 +2026,7 @@ mod tests {
         // Opening again changes nothing and makes no second backup.
         drop(db);
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), BUDGET as i64);
+        assert_eq!(db.schema_version().unwrap(), MIGRATIONS.len() as i64);
         assert_eq!(db.budget("w").unwrap().unwrap(), w);
         assert_eq!(
             std::fs::read_dir(dir.path().join("backups"))
@@ -2011,6 +2034,74 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn an_index_before_the_issue_migration_gains_task_issues_after_a_backup() {
+        // `task_issues` is this entry of `MIGRATIONS`, the last.
+        const ISSUES: usize = 20;
+        assert_eq!(MIGRATIONS.len(), ISSUES);
+        let before = ISSUES - 1;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(BASELINE).unwrap();
+            for sql in &MIGRATIONS[..before] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.execute_batch(&format!(
+                "PRAGMA user_version = {before};
+                 INSERT INTO repos (id, trunk_path, remote_url, default_branch)
+                     VALUES ('github.com/o/r', '/s/r', 'u', 'main');
+                 INSERT INTO tasks (id, slug, name, created_at, last_activity)
+                     VALUES ('t', 't', 't', 1, 1);
+                 INSERT INTO task_prs (task_id, repo_id, number, title, url, state, updated_at)
+                     VALUES ('t', 'github.com/o/r', 3, 'pr', 'u', 'open', 'x');
+                 INSERT INTO task_budgets (task_id, max_secs, max_turns, used_secs, used_turns, warned)
+                     VALUES ('t', 3600, 20, 100, 3, 80);"
+            ))
+            .unwrap();
+        }
+        let dump = |p: &Path| -> Vec<String> {
+            let conn = Connection::open(p).unwrap();
+            ["tasks", "task_prs", "task_budgets", "repos"]
+                .iter()
+                .flat_map(|t| {
+                    let mut stmt = conn.prepare(&format!("SELECT * FROM {t}")).unwrap();
+                    let n = stmt.column_count();
+                    stmt.query_map([], |r| {
+                        Ok((0..n)
+                            .map(|i| format!("{:?}", r.get_ref(i).unwrap()))
+                            .collect::<Vec<_>>()
+                            .join("|"))
+                    })
+                    .unwrap()
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .unwrap()
+                })
+                .collect()
+        };
+        let old_rows = dump(&path);
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), ISSUES as i64);
+        assert!(db.task_issues().unwrap().is_empty());
+        assert_eq!(db.list_task_prs("t").unwrap().len(), 1);
+
+        let backups: Vec<_> = std::fs::read_dir(dir.path().join("backups"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(backups.len(), 1, "{backups:?}");
+        let name = backups[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert!(name.starts_with(&format!("index-v{before}-")), "{name}");
+        // The backup is the index as it was; the rows it had are as they were.
+        assert_eq!(dump(&backups[0]), old_rows);
+        assert_eq!(dump(&path), old_rows);
     }
 
     #[test]

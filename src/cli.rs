@@ -465,6 +465,13 @@ pub enum TaskCommands {
         /// Branch for the worktree of the single --repo
         #[arg(long, requires = "repos")]
         branch: Option<String>,
+        /// Link the task to a GitHub issue that exists: `12` (in the first
+        /// --repo), `o/r#12` or its URL. Nothing is written to GitHub; its
+        /// title, body and labels go into the brief as untrusted data, the
+        /// branch defaults to `<number>-<name>`, and the agent is told to put
+        /// `Closes o/r#12` in its PR. One live task holds an issue
+        #[arg(long, value_name = "ISSUE")]
+        issue: Option<String>,
         /// Start the task's agent straight away, with this as its first prompt
         #[arg(long, allow_hyphen_values = true)]
         prompt: Option<String>,

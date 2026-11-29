@@ -449,6 +449,12 @@ fn handle_hook(
                     }
                     _ => None,
                 };
+                // Its issue, if it has one, beside the policy: the PR is what
+                // closes it.
+                let policy = policy.map(|line| match tasks::issue_line(app, task) {
+                    Some(issue) => format!("{line}\n{issue}"),
+                    None => line,
+                });
                 // Its agent profile's instructions, then its project's shared
                 // docs, after its brief, on the same terms as the policy line.
                 let own =

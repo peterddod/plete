@@ -257,6 +257,67 @@ struct Row {
     run_state: &'static str,
     /// The task whose run state holds this one, when that is not `run`.
     held_by: Option<String>,
+    /// The GitHub issue it is linked to.
+    issue: Option<IssueJson>,
+}
+
+/// A task's linked issue in JSON.
+#[derive(Debug, Serialize)]
+pub struct IssueJson {
+    pub repo: String,
+    pub number: u64,
+    pub url: String,
+    /// `open` or `closed`.
+    pub state: String,
+    /// plete made the issue, as against linking one that was there.
+    pub created_by_plete: bool,
+}
+
+impl IssueJson {
+    pub fn of(row: &crate::db::issues::IssueRow) -> Self {
+        Self {
+            repo: row.repo().to_string(),
+            number: row.number,
+            url: row.url.clone(),
+            state: row.state.clone(),
+            created_by_plete: row.created_by_plete,
+        }
+    }
+}
+
+/// Read `task`'s issue again if its row is stale: on demand, throttled, and a
+/// failure keeps the cache. The TUI and other readers use the cache alone.
+pub fn refresh_issue(app: &App, task: &TaskRecord) {
+    if task.state == crate::db::tasks::TaskState::Active {
+        let _ = crate::issues::refresh(app, &task.id, false);
+    }
+}
+
+/// The lines `plete task show` and `plete task last` say of `task`'s issue,
+/// as `caller` is shown them: its title is whatever someone wrote on GitHub.
+/// From the cached row; [`refresh_issue`] reads it again first.
+pub fn issue_text(app: &App, caller: &Caller, task: &TaskRecord) -> Option<String> {
+    let row = app.db.task_issue(&task.id).ok().flatten()?;
+    let checked = match row.checked_at {
+        0 => String::new(),
+        at => {
+            let local = at + crate::warmup::utc_offset(at);
+            let secs = local.rem_euclid(86_400);
+            format!(", checked {:02}:{:02}", secs / 3600, secs % 3600 / 60)
+        }
+    };
+    Some(format!(
+        "issue {} \"{}\" — {}{checked}{}\n{}\n",
+        row.short(),
+        crate::commands::task::shown_github(caller, &row.title),
+        crate::issues::state_text(&row),
+        if row.created_by_plete {
+            "; created by plete"
+        } else {
+            ""
+        },
+        crate::commands::task::shown_github(caller, &row.url),
+    ))
 }
 
 /// The tree under the assistant, or, for a task with a parent, under it.
@@ -331,6 +392,7 @@ fn tree(app: &App, top: &TaskRecord) -> Result<Vec<Row>> {
             state: task.state.as_str(),
             run_state: run.as_str(),
             held_by: holder.map(|h| h.slug),
+            issue: app.db.task_issue(&task.id)?.as_ref().map(IssueJson::of),
         });
     }
     Ok(rows)
@@ -359,6 +421,11 @@ pub struct Shown {
     /// The open asks it holds: blocked, or a question, from a child or
     /// passed up to it from deeper down.
     pub open: Vec<OpenAsk>,
+    /// The GitHub issue it is linked to.
+    pub issue: Option<IssueJson>,
+    /// What the text form says of it.
+    #[serde(skip)]
+    pub issue_text: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -450,6 +517,7 @@ pub fn show(app: &App, name: &str, json: bool) -> Result<()> {
     };
     let (caller, task) = permissions::resolve_target(app, &target)?;
     permissions::in_scope(app, &caller, Verb::ManagerShow, &task)?;
+    refresh_issue(app, &task);
     let shown = shown(app, &caller, &task)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&shown)?);
@@ -617,6 +685,8 @@ pub fn shown(app: &App, caller: &Caller, task: &TaskRecord) -> Result<Shown> {
         run,
         children,
         open,
+        issue: app.db.task_issue(&task.id)?.as_ref().map(IssueJson::of),
+        issue_text: issue_text(app, caller, task),
     })
 }
 
@@ -711,6 +781,9 @@ pub fn shown_text(s: &Shown) -> String {
             }
         }
         None => out.push_str("no brief\n"),
+    }
+    if let Some(issue) = &s.issue_text {
+        out.push_str(issue);
     }
     out.push_str(&format!("grant: {}\n", list(&s.grant)));
     let effective: Vec<String> = s.effective.iter().map(|c| c.to_string()).collect();
@@ -1687,6 +1760,7 @@ mod tests {
             serde_json::json!({
                 "task": "api",
                 "path": "assistant/api",
+                "issue": null,
                 "quiet": false,
                 "kind": "work",
                 "state": "active",

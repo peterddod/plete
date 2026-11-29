@@ -88,6 +88,7 @@ plete task ls [--archived]                # with what each task's agent is doing
 plete task open fix-login                 # the task's agent, in tmux (started if need be)
 plete task new fix-x --prompt "Fix X"     # …and start its agent on a brief
 plete task new fix-y --pr ask             # its PR policy: auto, draft or ask (see [tasks] pr)
+plete task new fix-12 --repo api --issue 12  # link GitHub issue api#12 (or o/r#12, or its URL); branch 12-fix-12
 plete task send fix-login "add tests too" # message the task's agent
 plete task interrupt fix-login            # end the agent's current turn, keeping its session
 plete task restart fix-login [--force]    # end the agent and resume its conversation in a new one
@@ -1114,6 +1115,27 @@ about 30 seconds: the task shows `needs input – trust folder`, with a
 notification unless you are attached to it, or, with
 [`auto_trust`](#the-coding-agents-harness) on, plete answers yes for you
 (never for a task paused or stopped).
+
+### Tasks and GitHub issues
+
+`plete task new <name> --repo R --issue <12 | o/r#12 | URL>` links a task to an
+issue that exists. plete only reads: nothing is written to GitHub, and the repo
+may be read-only. The issue's title, body (cut at 8 KB) and labels go into the
+task's brief fenced as untrusted GitHub data; the worktree's branch defaults to
+`<number>-<name>` (`--branch` wins); and each session's context says
+`Issue: o/r#12 — put "Closes o/r#12" in the PR body`, so merging the PR closes
+the issue (plete does not write PR bodies). One live task holds an issue:
+linking one a live task has, or `plete task unarchive` of a task whose issue
+another live task now holds, is refused naming that task; an archived task
+frees it.
+
+`plete task ls` has an `ISSUE` column (`#12`, with `✓` once the issue is closed
+on GitHub); `plete task show` and `plete task last` print
+`issue o/r#12 "title" — open|closed (completed|not planned), checked 14:02` and
+the issue's URL on a line of its own, and `plete task show --json` and
+`plete task tree --json` carry `issue: {repo, number, url, state, created_by_plete}`. `task show`
+reads the issue again when it was last read over 10 minutes ago (one `gh api`
+call with an ETag, free when nothing changed; a failure keeps the cached line).
 
 ### Messaging an agent
 

@@ -472,6 +472,85 @@ pub fn current_user(repo_dir: &Path) -> Result<String> {
         .to_string())
 }
 
+/// An issue as GitHub's REST API gives it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Issue {
+    /// GitHub's id, which the sub-issues API takes; not the number.
+    pub id: i64,
+    pub number: u64,
+    pub title: String,
+    #[serde(default)]
+    pub body: Option<String>,
+    /// `open` or `closed`.
+    pub state: String,
+    #[serde(default)]
+    pub state_reason: Option<String>,
+    #[serde(default)]
+    pub labels: Vec<IssueLabel>,
+    #[serde(default)]
+    pub user: Option<IssueUser>,
+    pub html_url: String,
+    /// Present when the "issue" is a pull request.
+    #[serde(default)]
+    pub pull_request: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct IssueLabel {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct IssueUser {
+    pub login: String,
+}
+
+/// Issue `number` of `repo` (`owner/name`).
+pub fn issue_view(dir: &Path, repo: &str, number: u64) -> Result<Issue> {
+    let text = gh_ok(dir, &["api", &format!("repos/{repo}/issues/{number}")])?;
+    serde_json::from_str(&text).context("parse GitHub issue")
+}
+
+/// What reading an issue again found.
+#[derive(Debug)]
+pub enum IssueRead {
+    /// GitHub answered 304 to the `etag` given.
+    NotModified,
+    Changed {
+        issue: Box<Issue>,
+        etag: Option<String>,
+    },
+}
+
+/// Read issue `number` of `repo` again, with the `If-None-Match` of the last
+/// read: a 304 costs no rate limit.
+pub fn issue_read(dir: &Path, repo: &str, number: u64, etag: Option<&str>) -> Result<IssueRead> {
+    let endpoint = format!("repos/{repo}/issues/{number}");
+    let mut args = vec!["api", "--include", endpoint.as_str()];
+    let header;
+    if let Some(etag) = etag.filter(|e| header_value_ok(e)) {
+        header = format!("If-None-Match: {etag}");
+        args.extend(["-H", header.as_str()]);
+    }
+    let output = gh(dir, &args)?;
+    // gh fails on a 304, having printed it: the status line decides.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let Some(response) = parse_included(&stdout) else {
+        bail!("{}", gh_error(&output));
+    };
+    match response.status {
+        304 => Ok(IssueRead::NotModified),
+        200 => Ok(IssueRead::Changed {
+            issue: Box::new(serde_json::from_str(response.body).context("parse GitHub issue")?),
+            etag: response
+                .header("etag")
+                .filter(|v| header_value_ok(v))
+                .map(str::to_string),
+        }),
+        status => bail!("GitHub answered {status}: {}", gh_error(&output)),
+    }
+}
+
 /// Check `number` out on `branch` in the worktree at `dir` — or, with no
 /// branch, at the PR's head with HEAD detached.
 ///
