@@ -551,6 +551,46 @@ pub fn issue_read(dir: &Path, repo: &str, number: u64, etag: Option<&str>) -> Re
     }
 }
 
+/// What the signed-in user may do in `repo` (`owner/name`): `ADMIN`,
+/// `MAINTAIN`, `WRITE`, `TRIAGE`, `READ`.
+pub fn repo_permission(dir: &Path, repo: &str) -> Result<String> {
+    #[derive(Deserialize)]
+    struct View {
+        #[serde(rename = "viewerPermission")]
+        permission: String,
+    }
+    let text = gh_ok(dir, &["repo", "view", repo, "--json", "viewerPermission"])?;
+    let view: View = serde_json::from_str(&text).context("parse gh repo view output")?;
+    Ok(view.permission)
+}
+
+/// Whether `permission` (see [`repo_permission`]) lets plete write issues.
+pub fn can_write(permission: &str) -> bool {
+    matches!(permission, "WRITE" | "MAINTAIN" | "ADMIN")
+}
+
+/// Make an issue in `repo`, assigned to `assignee`, with no labels; what
+/// GitHub made, which has the id the sub-issues API takes. One call.
+pub fn issue_create(
+    dir: &Path,
+    repo: &str,
+    title: &str,
+    body: &str,
+    assignee: &str,
+) -> Result<Issue> {
+    let endpoint = format!("repos/{repo}/issues");
+    let title = format!("title={title}");
+    let body = format!("body={body}");
+    let assignee = format!("assignees[]={assignee}");
+    let text = gh_ok(
+        dir,
+        &[
+            "api", "-X", "POST", &endpoint, "-f", &title, "-f", &body, "-f", &assignee,
+        ],
+    )?;
+    serde_json::from_str(&text).context("parse the issue GitHub made")
+}
+
 /// Check `number` out on `branch` in the worktree at `dir` — or, with no
 /// branch, at the PR's head with HEAD detached.
 ///

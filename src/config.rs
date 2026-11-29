@@ -320,6 +320,11 @@ pub struct AssistantConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow: Vec<String>,
 
+    /// Capabilities it is denied: [`ASSISTANT_DEFAULT_ON`] ones it would
+    /// hold without being listed, and any `allow` names; a denied one wins.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny: Vec<String>,
+
     /// Desktop notification for each action it takes (default: on).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify: Option<bool>,
@@ -340,9 +345,29 @@ pub struct AssistantConfig {
 impl AssistantConfig {
     fn is_empty(&self) -> bool {
         self.allow.is_empty()
+            && self.deny.is_empty()
             && self.notify.is_none()
             && self.rules.is_empty()
             && self.push.is_none()
+    }
+
+    /// What the assistant may do: `allow`, with [`ASSISTANT_DEFAULT_ON`]
+    /// added, less `deny`. Every read of the assistant's list goes through
+    /// this.
+    pub fn effective_allow(&self) -> Vec<String> {
+        let mut list = self.allow.clone();
+        for name in ASSISTANT_DEFAULT_ON {
+            if !list.iter().any(|a| permissions::is(a, name)) {
+                list.push(name.to_string());
+            }
+        }
+        list.retain(|a| {
+            let Some(held) = permissions::capability(a.trim()) else {
+                return true;
+            };
+            !self.deny.iter().any(|d| permissions::is(d, held.name))
+        });
+        list
     }
 
     pub fn notify(&self) -> bool {
@@ -1113,7 +1138,11 @@ pub const HELD_FLOOR: &[&str] = &["pr.merge", "pr.comment", "pr.review", "task.d
 
 /// Capabilities no default grant holds unless the user names them in
 /// `[managers] worker_default` or `manager_default`: given by name only.
-pub const NAMED_ONLY: &[&str] = &["assistant.interrupt"];
+pub const NAMED_ONLY: &[&str] = &["assistant.interrupt", "issue.create"];
+
+/// Capabilities the assistant holds without `[assistant] allow` listing
+/// them, unless `[assistant] deny` does.
+pub const ASSISTANT_DEFAULT_ON: &[&str] = &["issue.create"];
 
 /// The tree's keys in `[tasks]` (or `[managers]`), checked and with their
 /// defaults filled in.
@@ -2096,6 +2125,40 @@ mod tests {
         assert!(toml::from_str::<Config>("[review]\nmax_live = 0\n").is_ok());
         let config: Config = toml::from_str("[review]\ntime = \"soon\"\nturns = 0\n").unwrap();
         assert_eq!(config.review.max_live().unwrap(), 2);
+    }
+
+    #[test]
+    fn the_assistant_deny_list_round_trips_and_wins_over_the_default_and_allow() {
+        let config: Config =
+            toml::from_str("[assistant]\nallow = [\"task.create\"]\ndeny = [\"issue.create\"]\n")
+                .unwrap();
+        assert_eq!(config.assistant.deny, ["issue.create"]);
+        assert_eq!(config.assistant.effective_allow(), ["task.create"]);
+        let again: Config = toml::from_str(&toml::to_string_pretty(&config).unwrap()).unwrap();
+        assert_eq!(again.assistant.deny, ["issue.create"]);
+        // Nothing denied: the default is added once, after what is listed.
+        let c = AssistantConfig {
+            allow: vec!["task.create".into()],
+            ..AssistantConfig::default()
+        };
+        assert_eq!(c.effective_allow(), ["task.create", "issue.create"]);
+        let c = AssistantConfig {
+            allow: vec!["issue.create".into()],
+            ..AssistantConfig::default()
+        };
+        assert_eq!(c.effective_allow(), ["issue.create"]);
+        // Empty deny is not written.
+        assert!(!toml::to_string(&Config::default())
+            .unwrap()
+            .contains("deny"));
+        // A bad name is refused where the config is checked.
+        let err = crate::setup::check_config("[assistant]\ndeny = [\"nope\"]\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("[assistant] deny:") && err.contains("nope"),
+            "{err}"
+        );
     }
 
     #[test]

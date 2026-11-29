@@ -114,6 +114,11 @@ pub const CAPABILITIES: &[Capability] = &[
         "submit pull request reviews",
         &["gh pr review"],
     ),
+    ext(
+        "issue.create",
+        "create issues and sub-issues, and comment on or close them when archiving",
+        &["gh issue create", "gh api *sub_issues*"],
+    ),
     cap("pr.merge", "merge pull requests", &["plete pr merge"]),
     cap("project.read", "list projects", &["plete projects ls"]),
     cap("project.create", "make projects", &["plete projects new"]),
@@ -339,7 +344,7 @@ pub fn capability(name: &str) -> Option<&'static Capability> {
 
 /// Whether `name`, as written in config or a grant, is `capability`, by
 /// its name or an old one.
-fn is(name: &str, capability: &str) -> bool {
+pub(crate) fn is(name: &str, capability: &str) -> bool {
     self::capability(name.trim()).is_some_and(|c| c.name == capability)
 }
 
@@ -448,7 +453,13 @@ fn at_terminal_of(
 /// The capabilities `[assistant] allow` lists that plete knows: the root's
 /// list, which every list below it is cut by.
 fn root_list(app: &App) -> Vec<&'static str> {
-    known(app.config.assistant.allow.iter().map(String::as_str))
+    known(
+        app.config
+            .assistant
+            .effective_allow()
+            .iter()
+            .map(String::as_str),
+    )
 }
 
 /// The capabilities among `names` that plete knows, once each.
@@ -1011,6 +1022,11 @@ pub fn refusal(capability: &str, allow: &[String], config_path: &Path) -> Option
          ask the user to do it, or to allow it there",
         config_path.display()
     );
+    if config::ASSISTANT_DEFAULT_ON.contains(&capability) {
+        message.push_str(&format!(
+            " (`{capability}` is on unless `[assistant] deny` lists it; remove it there)"
+        ));
+    }
     let unknown: Vec<&str> = allow
         .iter()
         .map(|a| a.trim())
@@ -1023,6 +1039,53 @@ pub fn refusal(capability: &str, allow: &[String], config_path: &Path) -> Option
         ));
     }
     Some(message)
+}
+
+/// Check that `caller` may create issues on GitHub (`issue.create`; the user
+/// always may), `action` saying what: the refusal as an error, logged for the
+/// assistant. Returns the action to [`Authorized::record`] once it has run.
+pub fn authorize_issue_create(
+    app: &App,
+    caller: &Caller,
+    action: String,
+) -> Result<Option<Authorized>> {
+    const CAP: &str = "issue.create";
+    match caller {
+        Caller::User => Ok(None),
+        Caller::Root => {
+            let log = actions_log(&app.home);
+            if let Some(message) = refusal(
+                CAP,
+                &app.config.assistant.effective_allow(),
+                &config::config_path(&app.home),
+            ) {
+                if let Err(e) = append(&log, CAP, &action, Outcome::Denied, None) {
+                    eprintln!("plete: warning: could not write {}: {e:#}", log.display());
+                }
+                bail!(message);
+            }
+            Ok(Some(Authorized {
+                capability: CAP,
+                action,
+                log,
+                notify: app.config.assistant.notify().then(|| app.home.clone()),
+            }))
+        }
+        Caller::Node(node) => {
+            if !effective(app, node)?.contains(&CAP) {
+                let about = self::capability(CAP).map_or("do that", |c| c.about);
+                let cut = cut_by(app, node, CAP)?;
+                bail!(node_refusal(&node.slug, about, CAP, cut.as_deref()));
+            }
+            Ok(Some(Authorized {
+                capability: CAP,
+                action,
+                log: actions_log_for(app, node),
+                notify: None,
+            }))
+        }
+        Caller::Review(review) => bail!("review {}'s agent may not create issues", review.label()),
+    }
 }
 
 /// Check that the caller may clone `url` into the store, which `plete
@@ -1039,7 +1102,7 @@ pub fn may_clone(app: &App, url: &str) -> Result<Option<Authorized>> {
             let log = actions_log(&app.home);
             let message = refusal(
                 "repo.clone",
-                &app.config.assistant.allow,
+                &app.config.assistant.effective_allow(),
                 &config::config_path(&app.home),
             );
             // Logged as a refused `plete clone` is ([`authorize_as`]).
@@ -1386,7 +1449,7 @@ pub fn authorize_as(
     let settings = &app.config.assistant;
     let log = actions_log(&app.home);
     let config_path = config::config_path(&app.home);
-    if let Some(message) = refusal(capability, &settings.allow, &config_path) {
+    if let Some(message) = refusal(capability, &settings.effective_allow(), &config_path) {
         let about = self::capability(capability).map_or("", |c| c.about);
         let tried = action.unwrap_or_else(|| about.to_string());
         if let Err(e) = append(&log, capability, &tried, Outcome::Denied, None) {
@@ -2550,13 +2613,15 @@ mod tests {
         let root = crate::assistant::ensure(&app).unwrap();
         let m = add(&app, "m", TaskKind::Work, Some(&root), &every());
         let k = add(&app, "k", TaskKind::Work, Some(&m), &every());
+        // `issue.create` is on for the assistant without being listed, and the
+        // grants here name it (`every`), so these hold it.
         assert_eq!(
             sorted(effective(&app, &m).unwrap()),
-            ["pr.merge", "task.create"]
+            ["issue.create", "pr.merge", "task.create"]
         );
         assert_eq!(
             sorted(effective(&app, &k).unwrap()),
-            ["pr.merge", "task.create"]
+            ["issue.create", "pr.merge", "task.create"]
         );
     }
 
@@ -2567,6 +2632,11 @@ mod tests {
             let (_dir, mut app, _w) = tree();
             app.config.assistant.allow = root.iter().map(|c| c.to_string()).collect();
             let root_row = crate::assistant::ensure(&app).unwrap();
+            // `issue.create` is on for the assistant whatever it lists.
+            let mut root = root.clone();
+            if !root.contains(&"issue.create") {
+                root.push("issue.create");
+            }
             assert_eq!(
                 sorted(effective(&app, &root_row).unwrap()),
                 sorted(root.clone())
@@ -3869,6 +3939,174 @@ mod tests {
         run_as(&app, &asked, &["report", "done", "ok"], false).unwrap();
         let e = run_as(&app, &user_asked, &["report", "done", "ok"], false).unwrap_err();
         assert!(e.to_string().contains("no one to report to"), "{e}");
+    }
+
+    #[test]
+    fn issue_create_is_an_external_capability_with_its_patterns() {
+        let cap = capability("issue.create").unwrap();
+        assert!(cap.commands.is_empty());
+        assert_eq!(cap.external, ["gh issue create", "gh api *sub_issues*"]);
+        assert_eq!(parse_capability(" issue.create ").unwrap(), "issue.create");
+        let allowed = allowed_commands(&["issue.create".into()]);
+        for pattern in cap.external {
+            assert!(allowed.contains(&pattern.to_string()), "{allowed:?}");
+        }
+        assert!(!allowed_commands(&[]).contains(&"gh issue create".to_string()));
+        // Not in a default grant, so a child must be given it by name.
+        assert!(config::NAMED_ONLY.contains(&"issue.create"));
+        let (_dir, app, _w) = tree();
+        let policy = app.config.manager_policy().unwrap();
+        assert!(!default_grant(false, &policy).contains(&"issue.create"));
+        assert!(!default_grant(true, &policy).contains(&"issue.create"));
+    }
+
+    #[test]
+    fn a_task_with_a_parent_is_denied_gh_issue_create_unless_it_holds_the_capability() {
+        let (_dir, app, w) = tree();
+        for pattern in ["gh issue create", "gh api *sub_issues*"] {
+            let deny = task_deny(&app, &w).unwrap();
+            assert!(deny.contains(&pattern.to_string()), "{deny:?}");
+        }
+        // Granted, and the assistant holds it by default: not denied.
+        app.db.set_grants(&w.id, &["issue.create"]).unwrap();
+        let deny = task_deny(&app, &w).unwrap();
+        assert!(!deny.contains(&"gh issue create".to_string()), "{deny:?}");
+        // A top-level task has no capability rules.
+        let top = app.db.get_task("top-id").unwrap().unwrap();
+        assert!(task_deny(&app, &top).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_assistant_holds_issue_create_by_default_and_deny_removes_it() {
+        let (_dir, mut app, _w) = tree();
+        let held = |app: &App| root_list(app).contains(&"issue.create");
+        assert!(held(&app), "on with no config");
+        app.config.assistant.allow = vec!["task.create".into()];
+        assert!(held(&app), "on beside other allows");
+        app.config.assistant.deny = vec!["issue.create".into()];
+        assert!(!held(&app), "deny removes the default");
+        app.config.assistant.allow = vec!["issue.create".into()];
+        assert!(!held(&app), "deny wins over allow");
+        app.config.assistant.deny = vec![" issue.create ".into(), "nope".into()];
+        assert!(!held(&app), "names are trimmed, unknown ones ignored");
+        app.config.assistant.deny = vec!["task.create".into()];
+        assert!(held(&app), "deny of another capability leaves it");
+        assert!(!root_list(&app).contains(&"task.create"));
+    }
+
+    /// Every read of the assistant's list agrees: `effective`, `refusal`,
+    /// the harness's pre-approved commands and a child's denied ones.
+    #[test]
+    fn deny_reaches_every_reader_of_the_assistants_list() {
+        let (_dir, mut app, w) = tree();
+        app.db.set_grants(&w.id, &["issue.create"]).unwrap();
+        let root = crate::assistant::ensure(&app).unwrap();
+        let path = config::config_path(&app.home);
+        let hooks = |app: &App| {
+            crate::runtime::assistant_hooks(
+                "plete".into(),
+                &app.config.assistant,
+                false,
+                &[],
+                "id",
+                false,
+            )
+        };
+        // On by default.
+        assert!(effective(&app, &root).unwrap().contains(&"issue.create"));
+        assert!(effective(&app, &w).unwrap().contains(&"issue.create"));
+        assert!(refusal(
+            "issue.create",
+            &app.config.assistant.effective_allow(),
+            &path
+        )
+        .is_none());
+        assert!(hooks(&app).allow.contains(&"gh issue create".to_string()));
+        assert!(!task_deny(&app, &w)
+            .unwrap()
+            .contains(&"gh issue create".to_string()));
+        // Denied: the assistant, its hooks, its refusal and a child it cut.
+        app.config.assistant.deny = vec!["issue.create".into()];
+        assert!(!effective(&app, &root).unwrap().contains(&"issue.create"));
+        assert!(!effective(&app, &w).unwrap().contains(&"issue.create"));
+        let message = refusal(
+            "issue.create",
+            &app.config.assistant.effective_allow(),
+            &path,
+        )
+        .unwrap();
+        assert!(message.contains("[assistant] deny"), "{message}");
+        assert!(!hooks(&app).allow.contains(&"gh issue create".to_string()));
+        assert!(task_deny(&app, &w)
+            .unwrap()
+            .contains(&"gh issue create".to_string()));
+        assert_eq!(
+            cut_by(&app, &w, "issue.create")
+                .unwrap()
+                .as_deref()
+                .map(|c| c.starts_with("`[assistant] allow`")),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn issue_create_is_bounded_by_the_parent() {
+        let (_dir, app, _w) = tree();
+        let root = crate::assistant::ensure(&app).unwrap();
+        let m = add(&app, "m", TaskKind::Work, Some(&root), &["task.create"]);
+        let k = add(&app, "k", TaskKind::Work, Some(&m), &["issue.create"]);
+        // The parent lacks it, so the grandchild's grant is cut by it.
+        assert!(!effective(&app, &k).unwrap().contains(&"issue.create"));
+        assert_eq!(
+            cut_by(&app, &k, "issue.create").unwrap().as_deref(),
+            Some("task m")
+        );
+        app.db
+            .set_grants(&m.id, &["task.create", "issue.create"])
+            .unwrap();
+        assert!(effective(&app, &k).unwrap().contains(&"issue.create"));
+    }
+
+    #[test]
+    fn authorizing_an_issue_is_free_for_the_user_and_gated_for_agents() {
+        let (_dir, mut app, w) = tree();
+        let action = || "made an issue".to_string();
+        assert!(authorize_issue_create(&app, &Caller::User, action())
+            .unwrap()
+            .is_none());
+        assert!(authorize_issue_create(&app, &Caller::Root, action())
+            .unwrap()
+            .is_some());
+        // A child without the grant is refused by its own grant; with it, it is not.
+        let node = Caller::Node(w.clone());
+        let e = authorize_issue_create(&app, &node, action())
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(e.contains("`issue.create` is not in its grant"), "{e}");
+        app.db.set_grants(&w.id, &["issue.create"]).unwrap();
+        assert!(authorize_issue_create(&app, &node, action())
+            .unwrap()
+            .is_some());
+        // The assistant denied it: refused, and its child is cut.
+        app.config.assistant.deny = vec!["issue.create".into()];
+        let e = authorize_issue_create(&app, &Caller::Root, action())
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(e.contains("[assistant] deny"), "{e}");
+        let e = authorize_issue_create(&app, &node, action())
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(e.contains("cut by"), "{e}");
+        let log = std::fs::read_to_string(actions_log(&app.home)).unwrap();
+        assert!(
+            log.contains("issue.create") && log.contains("denied"),
+            "{log}"
+        );
+        // A review's agent may not.
+        assert!(authorize_issue_create(&app, &review_of(None), action()).is_err());
     }
 
     /// Unless `[review] read_only`, a review's agent is gated like whoever
