@@ -980,6 +980,22 @@ pub struct GlobalTasksConfig {
     /// and are logged and notified when granted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<Vec<String>>,
+
+    /// What `plete task archive` does on GitHub for a task that is done and
+    /// linked to an issue (default: `none`): `comment` says so on the issue,
+    /// `close` also closes it as completed. `--comment-issue` and
+    /// `--close-issue` override it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_archive_issue: Option<ArchiveIssue>,
+}
+
+/// What archiving a done task does to its issue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ArchiveIssue {
+    None,
+    Comment,
+    Close,
 }
 
 impl GlobalTasksConfig {

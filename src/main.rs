@@ -476,7 +476,16 @@ fn run(command: Option<Commands>, wake: Option<waiter::WakeEnv>) -> Result<()> {
                     name,
                     force,
                     recursive,
-                } => commands::task::archive(&app, &name, force, recursive)?,
+                    comment_issue,
+                    close_issue,
+                } => {
+                    let on_issue = match (comment_issue, close_issue) {
+                        (_, true) => Some(config::ArchiveIssue::Close),
+                        (true, _) => Some(config::ArchiveIssue::Comment),
+                        _ => None,
+                    };
+                    commands::task::archive(&app, &name, force, recursive, on_issue)?
+                }
                 TaskCommands::Unarchive { name, recursive } => {
                     commands::task::unarchive(&app, &name, recursive)?
                 }
