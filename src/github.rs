@@ -927,6 +927,16 @@ pub fn open_in_browser(repo_dir: &Path, number: u64) -> Result<()> {
     gh_ok(repo_dir, &["pr", "view", &number.to_string(), "--web"]).map(|_| ())
 }
 
+/// Open issue `number` of `repo` in the browser, through `gh` so its browser
+/// setting applies.
+pub fn open_issue(dir: &Path, repo: &str, number: u64) -> Result<()> {
+    gh_ok(
+        dir,
+        &["issue", "view", &number.to_string(), "-R", repo, "--web"],
+    )
+    .map(|_| ())
+}
+
 #[derive(Deserialize)]
 struct ReviewRecord {
     id: u64,
