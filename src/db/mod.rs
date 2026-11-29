@@ -646,7 +646,8 @@ const MIGRATIONS: &[&str] = &[
         state TEXT NOT NULL DEFAULT 'open',
         state_reason TEXT,
         checked_at INTEGER NOT NULL DEFAULT 0,
-        etag TEXT
+        etag TEXT,
+        created_by_plete INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX task_issues_issue ON task_issues(repo_id, number);
     ",

@@ -19110,6 +19110,7 @@ fn a_closed_issue_shows_a_tick_in_ls() {
         "{json}"
     );
     assert!(json.contains("\"repo\": \"acme/widget\""), "{json}");
+    assert!(json.contains("\"created_by_plete\": false"), "{json}");
     let tree = stdout_of(&lab.plete(&["task", "tree", "--json"]));
     assert!(
         tree.contains("\"issue\"") && tree.contains("issues/13"),

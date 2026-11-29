@@ -269,6 +269,8 @@ pub struct IssueJson {
     pub url: String,
     /// `open` or `closed`.
     pub state: String,
+    /// plete made the issue, as against linking one that was there.
+    pub created_by_plete: bool,
 }
 
 impl IssueJson {
@@ -278,6 +280,7 @@ impl IssueJson {
             number: row.number,
             url: row.url.clone(),
             state: row.state.clone(),
+            created_by_plete: row.created_by_plete,
         }
     }
 }
@@ -304,10 +307,15 @@ pub fn issue_text(app: &App, caller: &Caller, task: &TaskRecord) -> Option<Strin
         }
     };
     Some(format!(
-        "issue {} \"{}\" — {}{checked}\n{}\n",
+        "issue {} \"{}\" — {}{checked}{}\n{}\n",
         row.short(),
         crate::commands::task::shown_github(caller, &row.title),
         crate::issues::state_text(&row),
+        if row.created_by_plete {
+            "; created by plete"
+        } else {
+            ""
+        },
         crate::commands::task::shown_github(caller, &row.url),
     ))
 }

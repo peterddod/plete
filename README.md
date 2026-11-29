@@ -1133,7 +1133,7 @@ frees it.
 on GitHub); `plete task show` and `plete task last` print
 `issue o/r#12 "title" — open|closed (completed|not planned), checked 14:02` and
 the issue's URL on a line of its own, and `plete task show --json` and
-`plete task tree --json` carry `issue: {repo, number, url, state}`. `task show`
+`plete task tree --json` carry `issue: {repo, number, url, state, created_by_plete}`. `task show`
 reads the issue again when it was last read over 10 minutes ago (one `gh api`
 call with an ETag, free when nothing changed; a failure keeps the cached line).
 
