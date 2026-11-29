@@ -19117,3 +19117,185 @@ fn a_closed_issue_shows_a_tick_in_ls() {
         "{tree}"
     );
 }
+
+const ISSUE_20: &str = r#"{"id":9020,"number":20,"title":"Make It","body":"b","state":"open","state_reason":null,"labels":[],"user":{"login":"ada"},"html_url":"https://github.com/acme/widget/issues/20"}"#;
+
+/// A lab whose fake gh lets the user write to acme/widget as `permission`,
+/// is signed in as ada, and makes issue 20 when asked.
+fn create_lab(permission: &str) -> IssueLab {
+    IssueLab::new(
+        fake_gh::FakeGh::new()
+            .on(
+                "repo view acme/widget --json viewerPermission",
+                &format!("{{\"viewerPermission\":\"{permission}\"}}"),
+            )
+            .on("api user --jq .login", "ada\n")
+            .on("api -X POST repos/acme/widget/issues *", ISSUE_20)
+            .on("api repos/acme/widget/issues/12", ISSUE_12),
+    )
+}
+
+#[test]
+fn a_bare_issue_makes_one_assigned_to_the_user_and_links_it() {
+    let lab = create_lab("WRITE");
+    let output = lab.plete(&[
+        "task",
+        "new",
+        "Make It",
+        "--repo",
+        "widget",
+        "--issue",
+        "--parent",
+        "assistant",
+        "--goal",
+        "Widen it",
+        "--done",
+        "tests pass",
+    ]);
+    succeeded(&output);
+    assert!(
+        stderr_of(&output)
+            .contains("made issue acme/widget#20: https://github.com/acme/widget/issues/20"),
+        "{}",
+        stderr_of(&output)
+    );
+    // One permission read, one login read, one POST; no label call of any kind.
+    let calls = lab.gh.calls();
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert_eq!(calls[0], "repo view acme/widget --json viewerPermission");
+    assert_eq!(calls[1], "api user --jq .login");
+    let post = &calls[2];
+    assert!(
+        post.starts_with("api -X POST repos/acme/widget/issues "),
+        "{post}"
+    );
+    assert!(
+        post.contains("title=Make It") && post.contains("assignees[]=ada"),
+        "{post}"
+    );
+    assert!(
+        post.contains("Goal: Widen it") && post.contains("Done when: tests pass"),
+        "{post}"
+    );
+    assert!(post.contains("Created by plete task make-it"), "{post}");
+    assert!(calls.iter().all(|c| !c.contains("label")), "{calls:?}");
+
+    assert_eq!(
+        git_stdout(
+            &["rev-parse", "--abbrev-ref", "HEAD"],
+            &path_from(&output).join("widget")
+        ),
+        "20-make-it"
+    );
+    let ls = stdout_of(&lab.plete(&["task", "ls"]));
+    assert!(ls.contains("#20"), "{ls}");
+    let shown = lab.plete(&["task", "show", "make-it"]);
+    let show = stdout_of(&shown);
+    assert!(show.contains("created by plete"), "{show}");
+    assert!(
+        show.contains("\nhttps://github.com/acme/widget/issues/20\n"),
+        "{show}"
+    );
+    let json = stdout_of(&lab.plete(&["task", "show", "make-it", "--json"]));
+    assert!(json.contains("\"created_by_plete\": true"), "{json}");
+    assert_eq!(lab.gh.calls().len(), 3, "show read nothing new");
+    // The issue is held: a second task cannot link it.
+    let again = lab.plete(&[
+        "task",
+        "new",
+        "dup",
+        "--repo",
+        "widget",
+        "--issue",
+        "acme/widget#20",
+    ]);
+    assert!(!again.status.success());
+}
+
+#[test]
+fn a_read_only_repo_makes_no_issue_and_no_task_but_still_links() {
+    for permission in ["READ", "TRIAGE"] {
+        let lab = create_lab(permission);
+        let output = lab.plete(&["task", "new", "nope", "--repo", "widget", "--issue"]);
+        assert!(!output.status.success(), "{permission}");
+        let err = stderr_of(&output);
+        assert!(
+            err.contains("read-only for you") && err.contains(permission),
+            "{err}"
+        );
+        assert!(!lab.lab.home().join("tasks/nope").exists());
+        assert!(lab.gh.writes().is_empty(), "{:?}", lab.gh.calls());
+        // Linking one that exists writes nothing, and never asks for the permission.
+        let before = lab.gh.calls().len();
+        succeeded(&lab.plete(&["task", "new", "linked", "--repo", "widget", "--issue", "12"]));
+        assert!(lab.gh.writes().is_empty(), "{:?}", lab.gh.calls());
+        assert_eq!(
+            lab.gh.calls()[before..],
+            ["api repos/acme/widget/issues/12"],
+            "{permission}"
+        );
+    }
+}
+
+#[test]
+fn a_bare_issue_needs_a_repo_and_gh() {
+    let lab = create_lab("WRITE");
+    let output = lab.plete(&["task", "new", "nope", "--issue"]);
+    assert!(!output.status.success());
+    assert!(
+        stderr_of(&output).contains("needs a --repo"),
+        "{}",
+        stderr_of(&output)
+    );
+    assert!(lab.gh.calls().is_empty());
+
+    // gh failing to make it: no task, and the reason is gh's.
+    let down = IssueLab::new(
+        fake_gh::FakeGh::new()
+            .on(
+                "repo view acme/widget --json viewerPermission",
+                "{\"viewerPermission\":\"ADMIN\"}",
+            )
+            .on("api user --jq .login", "ada\n")
+            .fail(
+                "api -X POST repos/acme/widget/issues *",
+                "gh: Validation Failed (HTTP 422)",
+            ),
+    );
+    let output = down.plete(&["task", "new", "nope", "--repo", "widget", "--issue"]);
+    assert!(!output.status.success());
+    assert!(
+        stderr_of(&output).contains("Validation Failed"),
+        "{}",
+        stderr_of(&output)
+    );
+    assert!(!down.lab.home().join("tasks/nope").exists());
+}
+
+#[test]
+fn a_task_that_fails_after_its_issue_was_made_names_the_issue() {
+    let lab = create_lab("MAINTAIN");
+    let output = lab.plete(&[
+        "task",
+        "new",
+        "Make It",
+        "--repo",
+        "widget",
+        "--issue",
+        "--branch",
+        "bad..name",
+    ]);
+    assert!(!output.status.success());
+    let err = stderr_of(&output);
+    assert!(
+        err.contains("the issue acme/widget#20 (https://github.com/acme/widget/issues/20) was made and is kept"),
+        "{err}"
+    );
+    assert!(!lab.lab.home().join("tasks/make-it").exists());
+    // Kept, never closed or edited.
+    assert!(lab
+        .gh
+        .calls()
+        .iter()
+        .all(|c| !c.contains("close") && !c.contains("PATCH")));
+}

@@ -569,49 +569,25 @@ pub fn can_write(permission: &str) -> bool {
     matches!(permission, "WRITE" | "MAINTAIN" | "ADMIN")
 }
 
-/// Make label `name` in `repo` if it is missing. Whether it can be put on an
-/// issue: false when GitHub refused it, which is no error.
-pub fn ensure_label(dir: &Path, repo: &str, name: &str, description: &str) -> bool {
-    match gh(
-        dir,
-        &[
-            "label",
-            "create",
-            name,
-            "-R",
-            repo,
-            "--description",
-            description,
-        ],
-    ) {
-        Ok(output) if output.status.success() => true,
-        Ok(output) => gh_error(&output).contains("already exists"),
-        Err(_) => false,
-    }
-}
-
-/// Make an issue in `repo`, assigned to `assignee`, with `labels`; what
+/// Make an issue in `repo`, assigned to `assignee`, with no labels; what
 /// GitHub made, which has the id the sub-issues API takes. One call.
 pub fn issue_create(
     dir: &Path,
     repo: &str,
     title: &str,
     body: &str,
-    labels: &[&str],
     assignee: &str,
 ) -> Result<Issue> {
     let endpoint = format!("repos/{repo}/issues");
     let title = format!("title={title}");
     let body = format!("body={body}");
     let assignee = format!("assignees[]={assignee}");
-    let labels: Vec<String> = labels.iter().map(|l| format!("labels[]={l}")).collect();
-    let mut args = vec![
-        "api", "-X", "POST", &endpoint, "-f", &title, "-f", &body, "-f", &assignee,
-    ];
-    for label in &labels {
-        args.extend(["-f", label.as_str()]);
-    }
-    let text = gh_ok(dir, &args)?;
+    let text = gh_ok(
+        dir,
+        &[
+            "api", "-X", "POST", &endpoint, "-f", &title, "-f", &body, "-f", &assignee,
+        ],
+    )?;
     serde_json::from_str(&text).context("parse the issue GitHub made")
 }
 

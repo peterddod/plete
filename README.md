@@ -1137,6 +1137,15 @@ the issue's URL on a line of its own, and `plete task show --json` and
 reads the issue again when it was last read over 10 minutes ago (one `gh api`
 call with an ETag, free when nothing changed; a failure keeps the cached line).
 
+`plete task new <name> --repo R --issue` (no number, after the name) **makes** the issue instead: in the first
+`--repo`, assigned to you, titled as the task is named, its body the `--prompt` (plus `--goal`/`--done`) and a
+footer `Created by plete task <slug>`, then links it as above. It needs `issue.create` (you always have it) and a
+repository you can write to (`gh repo view --json viewerPermission` is WRITE, MAINTAIN or ADMIN): on a read-only
+one it is refused with that reason and no task is made, and linking an existing issue there still works. With no
+`gh`, nothing is made; if making the task then fails, the error names the issue that was made (kept, never
+closed). plete never creates or applies GitHub labels; an issue it made is marked in its own index
+(`created_by_plete`), which `task show` ("created by plete") and `task show --json` report.
+
 ### Messaging an agent
 
 ```bash
@@ -3632,6 +3641,7 @@ what is missing. Reads (`plete ls`, `plete task ls`, `plete task last`, `plete p
 ```toml
 [assistant]
 allow = ["task.create", "task.send", "task.archive", "review.start", "worktree.add", "project.read"]
+deny = []       # capabilities it never holds: `issue.create` is on by default; deny wins over allow
 notify = true   # a notification for each action it takes
 push = false    # keep what is sent to it for `plete brief` (the default)
 ```
@@ -3640,15 +3650,17 @@ The capabilities: `task.create`, `task.open`, `task.send`, `task.archive`,
 `task.unarchive`, `task.delete`, `task.resync`, `worktree.add`, `worktree.rm`,
 `review.start`, `project.read`, `project.create`, `project.delete`,
 `project.write` (the project's shared docs), `repo.clone`, `repo.import`, `repo.sync`, `shell.install`, `watch.install`,
-`pr.comment`, `pr.review`, `pr.merge` (`plete pr merge`), `task.grant`
+`pr.comment`, `pr.review`, `issue.create` (`plete task new --issue` with no number, and
+`gh issue create`; held by the assistant without being listed, unless `[assistant] deny` names it, and
+never in a default grant: a task gets it with `--allow issue.create` or `plete task grant`), `pr.merge` (`plete pr merge`), `task.grant`
 (`plete task grant` and `budget`), `task.stop` (`plete task pause`, `resume` and `stop`) and
 `assistant.interrupt` (`--interrupt` on `plete report` and `plete task send
 assistant`, for the tasks under the assistant; see [Letting a task
-interrupt the assistant](#letting-a-task-interrupt-the-assistant)). Nothing is
+interrupt the assistant](#letting-a-task-interrupt-the-assistant)). Nothing else is
 allowed until listed. The assistant's Claude settings
 pre-approve exactly the matching `plete` commands, plus the `gh` commands of
-`pr.comment` (`gh pr comment`, `gh issue comment`) and `pr.review` (`gh pr
-review`), so allowed actions do not prompt. Every action it takes, and every one refused, is appended to
+`pr.comment` (`gh pr comment`, `gh issue comment`), `pr.review` (`gh pr
+review`) and `issue.create` (`gh issue create`, `gh api *sub_issues*`), so allowed actions do not prompt. Every action it takes, and every one refused, is appended to
 `~/.plete/assistant/actions.log`.
 
 A task with a parent (one the assistant made, or one made with `--parent

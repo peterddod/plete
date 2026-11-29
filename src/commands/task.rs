@@ -217,11 +217,8 @@ impl LinkedIssue {
     }
 }
 
-/// The label plete puts on the issues it makes.
-const ISSUE_LABEL: &str = "plete";
-
 /// Make an issue in the task's first `--repo` for `plete task new --issue`,
-/// assigned to the user, titled as the task is named, with the brief as its
+/// assigned to the user (no labels: plete never makes or applies one), titled as the task is named, with the brief as its
 /// body and a footer saying where it came from. Refused, with nothing made,
 /// without `issue.create` or on a repository the user cannot write to.
 fn create_issue(app: &App, caller: &Caller, args: &NewTaskArgs) -> Result<LinkedIssue> {
@@ -255,12 +252,7 @@ fn create_issue(app: &App, caller: &Caller, args: &NewTaskArgs) -> Result<Linked
         }
     }
     body.push_str(&format!("\n\n---\nCreated by plete task {slug}"));
-    let labels: &[&str] =
-        match github::ensure_label(dir, repo, ISSUE_LABEL, "Made by plete for a task") {
-            true => &[ISSUE_LABEL],
-            false => &[],
-        };
-    let made = github::issue_create(dir, repo, args.name.trim(), &body, labels, &login);
+    let made = github::issue_create(dir, repo, args.name.trim(), &body, &login);
     if let Some(authorized) = authorized {
         authorized.record(made.as_ref().err().map(|e| format!("{e:#}")));
     }
@@ -269,10 +261,9 @@ fn create_issue(app: &App, caller: &Caller, args: &NewTaskArgs) -> Result<Linked
         "plete: made issue {repo}#{}: {}",
         issue.number, issue.html_url
     );
-    Ok(LinkedIssue {
-        row: issues::row_of(&repo_id, &issue, None),
-        issue,
-    })
+    let mut row = issues::row_of(&repo_id, &issue, None);
+    row.created_by_plete = true;
+    Ok(LinkedIssue { row, issue })
 }
 
 /// Read the issue `spec` names, refusing before anything is made when a live

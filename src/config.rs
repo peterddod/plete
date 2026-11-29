@@ -2128,6 +2128,40 @@ mod tests {
     }
 
     #[test]
+    fn the_assistant_deny_list_round_trips_and_wins_over_the_default_and_allow() {
+        let config: Config =
+            toml::from_str("[assistant]\nallow = [\"task.create\"]\ndeny = [\"issue.create\"]\n")
+                .unwrap();
+        assert_eq!(config.assistant.deny, ["issue.create"]);
+        assert_eq!(config.assistant.effective_allow(), ["task.create"]);
+        let again: Config = toml::from_str(&toml::to_string_pretty(&config).unwrap()).unwrap();
+        assert_eq!(again.assistant.deny, ["issue.create"]);
+        // Nothing denied: the default is added once, after what is listed.
+        let c = AssistantConfig {
+            allow: vec!["task.create".into()],
+            ..AssistantConfig::default()
+        };
+        assert_eq!(c.effective_allow(), ["task.create", "issue.create"]);
+        let c = AssistantConfig {
+            allow: vec!["issue.create".into()],
+            ..AssistantConfig::default()
+        };
+        assert_eq!(c.effective_allow(), ["issue.create"]);
+        // Empty deny is not written.
+        assert!(!toml::to_string(&Config::default())
+            .unwrap()
+            .contains("deny"));
+        // A bad name is refused where the config is checked.
+        let err = crate::setup::check_config("[assistant]\ndeny = [\"nope\"]\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("[assistant] deny:") && err.contains("nope"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn reads_the_assistant_section() {
         let text = "[assistant]\nallow = [\"task.create\", \"task.send\"]\nnotify = false\n";
         let config: Config = toml::from_str(text).unwrap();

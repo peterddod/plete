@@ -68,7 +68,8 @@ impl FakeGh {
     pub fn install(&self, dir: &Path) -> Installed {
         let mut script = String::from("#!/bin/sh\n");
         let _ = writeln!(script, "D='{}'", dir.display());
-        script.push_str("echo \"$*\" >> \"$D/calls.log\"\ncase \"$*\" in\n");
+        // One line per call, a newline inside an argument shown as `|`.
+        script.push_str("printf '%s\\n' \"$(printf '%s' \"$*\" | tr '\\n' '|')\" >> \"$D/calls.log\"\ncase \"$*\" in\n");
         for (i, rule) in self.rules.iter().enumerate() {
             std::fs::write(dir.join(format!("r{i}.out")), &rule.stdout).unwrap();
             std::fs::write(dir.join(format!("r{i}.err")), &rule.stderr).unwrap();
