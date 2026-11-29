@@ -2092,7 +2092,11 @@ mod tests {
             .map(|e| e.unwrap().path())
             .collect();
         assert_eq!(backups.len(), 1, "{backups:?}");
-        let name = backups[0].file_name().unwrap().to_string_lossy().to_string();
+        let name = backups[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
         assert!(name.starts_with(&format!("index-v{before}-")), "{name}");
         // The backup is the index as it was; the rows it had are as they were.
         assert_eq!(dump(&backups[0]), old_rows);

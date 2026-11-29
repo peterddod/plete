@@ -516,7 +516,10 @@ pub fn issue_view(dir: &Path, repo: &str, number: u64) -> Result<Issue> {
 pub enum IssueRead {
     /// GitHub answered 304 to the `etag` given.
     NotModified,
-    Changed { issue: Issue, etag: Option<String> },
+    Changed {
+        issue: Box<Issue>,
+        etag: Option<String>,
+    },
 }
 
 /// Read issue `number` of `repo` again, with the `If-None-Match` of the last
@@ -538,7 +541,7 @@ pub fn issue_read(dir: &Path, repo: &str, number: u64, etag: Option<&str>) -> Re
     match response.status {
         304 => Ok(IssueRead::NotModified),
         200 => Ok(IssueRead::Changed {
-            issue: serde_json::from_str(response.body).context("parse GitHub issue")?,
+            issue: Box::new(serde_json::from_str(response.body).context("parse GitHub issue")?),
             etag: response
                 .header("etag")
                 .filter(|v| header_value_ok(v))

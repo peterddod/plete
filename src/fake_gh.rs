@@ -115,9 +115,19 @@ impl Installed {
         self.calls()
             .into_iter()
             .filter(|c| {
-                ["-X POST", "-X PATCH", "-X PUT", "-X DELETE", " create", " edit", " close", " comment", " --method"]
-                    .iter()
-                    .any(|w| c.contains(w))
+                [
+                    "-X POST",
+                    "-X PATCH",
+                    "-X PUT",
+                    "-X DELETE",
+                    " create",
+                    " edit",
+                    " close",
+                    " comment",
+                    " --method",
+                ]
+                .iter()
+                .any(|w| c.contains(w))
             })
             .collect()
     }

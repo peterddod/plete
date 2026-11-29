@@ -32,7 +32,9 @@ impl IssueRow {
 
     /// `o/r`, the form `gh -R` takes.
     pub fn repo(&self) -> &str {
-        self.repo_id.strip_prefix("github.com/").unwrap_or(&self.repo_id)
+        self.repo_id
+            .strip_prefix("github.com/")
+            .unwrap_or(&self.repo_id)
     }
 
     /// `o/r#12`.
@@ -46,7 +48,7 @@ const COLUMNS: &str =
 
 fn from_row(row: &Row<'_>, at: usize) -> rusqlite::Result<IssueRow> {
     Ok(IssueRow {
-        repo_id: row.get(at + 0)?,
+        repo_id: row.get(at)?,
         number: row.get::<_, i64>(at + 1)? as u64,
         issue_id: row.get(at + 2)?,
         url: row.get(at + 3)?,
@@ -128,6 +130,7 @@ impl Database {
     }
 
     /// Every task's linked issue, by task id.
+    #[cfg(test)]
     pub fn task_issues(&self) -> Result<Vec<(String, IssueRow)>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!("SELECT task_id, {COLUMNS} FROM task_issues"))?;
@@ -173,8 +176,8 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::tasks::{TaskKind, TaskRecord, TaskState};
     use crate::db::tasks::RunState;
+    use crate::db::tasks::{TaskKind, TaskRecord, TaskState};
     use crate::placement::Placement;
 
     fn open() -> (tempfile::TempDir, Database) {

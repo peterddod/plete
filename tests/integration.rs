@@ -2,6 +2,9 @@ use std::process::Command;
 
 use tempfile::TempDir;
 
+#[path = "../src/fake_gh.rs"]
+mod fake_gh;
+
 /// Drop every `PLETE_*` and `JEET_*` the suite inherited. plete reads either
 /// name, `PLETE_` first, so a `PLETE_HOME` from the session running the suite
 /// would win over the one a test sets, and a `JEET_HOME` would survive a
@@ -18870,4 +18873,246 @@ fn cold_skips_the_warmup_and_a_fresh_base_is_forked() {
     );
     assert!(lab.hold_of("forked").is_none());
     assert_eq!(lab.fork_base_of("forked"), Some(base));
+}
+
+// ---- tasks linked to GitHub issues: a fake gh only, never GitHub ----
+
+const ISSUE_12: &str = r#"{"id":9012,"number":12,"title":"Widen the widget","body":"It is too narrow.","state":"open","state_reason":null,"labels":[{"name":"bug"}],"user":{"login":"ada"},"html_url":"https://github.com/acme/widget/issues/12"}"#;
+
+/// A lab with `widget` cloned, and a fake `gh` answering for issue 12 (and
+/// 13, closed) of acme/widget, and 14, a pull request.
+struct IssueLab {
+    lab: StoreLab,
+    bin: TempDir,
+    gh: fake_gh::Installed,
+}
+
+impl IssueLab {
+    fn new(fake: fake_gh::FakeGh) -> Self {
+        let lab = StoreLab::new();
+        lab.clone_repo("widget");
+        let bin = TempDir::new().unwrap();
+        let gh = fake.install(bin.path());
+        Self { lab, bin, gh }
+    }
+
+    fn standard() -> Self {
+        let closed = ISSUE_12
+            .replace("\"number\":12", "\"number\":13")
+            .replace(
+                "\"state\":\"open\",\"state_reason\":null",
+                "\"state\":\"closed\",\"state_reason\":\"completed\"",
+            )
+            .replace("issues/12", "issues/13");
+        let pull = ISSUE_12.replace("\"user\"", "\"pull_request\":{},\"user\"");
+        Self::new(
+            fake_gh::FakeGh::new()
+                .on("api repos/acme/widget/issues/12", ISSUE_12)
+                .on("api repos/acme/widget/issues/13", &closed)
+                .on("api repos/acme/widget/issues/14", &pull)
+                .fail(
+                    "api repos/acme/widget/issues/99",
+                    "gh: Not Found (HTTP 404)",
+                ),
+        )
+    }
+
+    fn plete(&self, args: &[&str]) -> std::process::Output {
+        let path = format!(
+            "{}:{}",
+            self.bin.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        self.lab
+            .plete_at(args, &self.lab.home(), &[("PATH", path.as_str())])
+    }
+}
+
+#[test]
+fn an_issue_is_linked_by_number_url_or_name_and_nothing_is_written() {
+    for (i, spec) in [
+        "12",
+        "https://github.com/acme/widget/issues/12",
+        "acme/widget#12",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let lab = IssueLab::standard();
+        let name = format!("Fix It {i}");
+        let output = lab.plete(&[
+            "task",
+            "new",
+            &name,
+            "--repo",
+            "widget",
+            "--issue",
+            spec,
+            "--parent",
+            "assistant",
+            "--goal",
+            "g",
+        ]);
+        succeeded(&output);
+        assert!(
+            stderr_of(&output).contains("linked to acme/widget#12"),
+            "{}",
+            stderr_of(&output)
+        );
+        let task = path_from(&output);
+        assert_eq!(
+            git_stdout(&["rev-parse", "--abbrev-ref", "HEAD"], &task.join("widget")),
+            format!("12-fix-it-{i}")
+        );
+        let ls = stdout_of(&lab.plete(&["task", "ls"]));
+        assert!(ls.contains("ISSUE") && ls.contains("#12"), "{ls}");
+        assert!(!ls.contains("#12✓"), "{ls}");
+        let shown = lab.plete(&["task", "show", &format!("fix-it-{i}")]);
+        let show = stdout_of(&shown);
+        assert!(shown.status.success(), "{}", stderr_of(&shown));
+        assert!(
+            show.contains("issue acme/widget#12 \"Widen the widget\" — open"),
+            "{show}"
+        );
+        assert!(
+            show.contains("\nhttps://github.com/acme/widget/issues/12\n"),
+            "{show}"
+        );
+        // One read, no writes; showing it again within ten minutes asks nothing.
+        assert_eq!(
+            lab.gh.calls(),
+            ["api repos/acme/widget/issues/12"],
+            "{spec}"
+        );
+        assert!(lab.gh.writes().is_empty());
+    }
+}
+
+#[test]
+fn a_branch_given_wins_over_the_issue_branch() {
+    let lab = IssueLab::standard();
+    let output = lab.plete(&[
+        "task", "new", "Fix", "--repo", "widget", "--issue", "12", "--branch", "mine",
+    ]);
+    succeeded(&output);
+    assert_eq!(
+        git_stdout(
+            &["rev-parse", "--abbrev-ref", "HEAD"],
+            &path_from(&output).join("widget")
+        ),
+        "mine"
+    );
+}
+
+#[test]
+fn one_live_task_holds_an_issue_and_an_archived_one_frees_it() {
+    let lab = IssueLab::standard();
+    succeeded(&lab.plete(&["task", "new", "first", "--repo", "widget", "--issue", "12"]));
+    let output = lab.plete(&["task", "new", "second", "--repo", "widget", "--issue", "12"]);
+    assert!(!output.status.success());
+    let err = stderr_of(&output);
+    assert!(
+        err.contains("acme/widget#12") && err.contains("task first"),
+        "{err}"
+    );
+    assert!(!lab.lab.home().join("tasks/second").exists());
+
+    succeeded(&lab.plete(&["task", "archive", "first"]));
+    succeeded(&lab.plete(&["task", "new", "second", "--repo", "widget", "--issue", "12"]));
+    // The first cannot come back while the second holds it.
+    let output = lab.plete(&["task", "unarchive", "first"]);
+    assert!(!output.status.success());
+    let err = stderr_of(&output);
+    assert!(err.contains("task second holds acme/widget#12"), "{err}");
+    succeeded(&lab.plete(&["task", "archive", "second"]));
+    succeeded(&lab.plete(&["task", "unarchive", "first"]));
+    assert!(lab.gh.writes().is_empty());
+}
+
+#[test]
+fn unarchiving_a_subtree_is_all_or_nothing_over_issues() {
+    let lab = IssueLab::standard();
+    succeeded(&lab.plete(&["task", "new", "old", "--repo", "widget", "--issue", "12"]));
+    succeeded(&lab.plete(&["task", "archive", "old"]));
+    succeeded(&lab.plete(&["task", "new", "taker", "--repo", "widget", "--issue", "12"]));
+    let output = lab.plete(&["task", "unarchive", "old", "--recursive"]);
+    assert!(!output.status.success());
+    assert!(
+        stderr_of(&output).contains("task taker holds"),
+        "{}",
+        stderr_of(&output)
+    );
+    assert!(stdout_of(&lab.plete(&["task", "ls", "--archived"])).contains("old"));
+}
+
+#[test]
+fn an_issue_that_cannot_be_read_makes_no_task() {
+    let lab = IssueLab::standard();
+    for (spec, why) in [
+        ("99", "Not Found"),
+        ("14", "is a pull request"),
+        ("x", "not an issue number"),
+    ] {
+        let output = lab.plete(&["task", "new", "nope", "--repo", "widget", "--issue", spec]);
+        assert!(!output.status.success(), "{spec}");
+        assert!(
+            stderr_of(&output).contains(why),
+            "{spec}: {}",
+            stderr_of(&output)
+        );
+        assert!(!lab.lab.home().join("tasks/nope").exists(), "{spec}");
+    }
+    // gh failing for everything (not logged in, offline): nothing is made.
+    let down = IssueLab::new(fake_gh::FakeGh::new().fail("api *", "gh: not logged in"));
+    let output = down.plete(&["task", "new", "nope", "--repo", "widget", "--issue", "12"]);
+    assert!(!output.status.success());
+    assert!(
+        stderr_of(&output).contains("not logged in"),
+        "{}",
+        stderr_of(&output)
+    );
+    assert!(!down.lab.home().join("tasks/nope").exists());
+    assert!(down.gh.writes().is_empty());
+    // A bare number needs a repo.
+    let output = lab.plete(&["task", "new", "nope", "--issue", "12"]);
+    assert!(
+        stderr_of(&output).contains("needs a --repo"),
+        "{}",
+        stderr_of(&output)
+    );
+}
+
+#[test]
+fn a_closed_issue_shows_a_tick_in_ls() {
+    let lab = IssueLab::standard();
+    succeeded(&lab.plete(&[
+        "task",
+        "new",
+        "done",
+        "--repo",
+        "widget",
+        "--issue",
+        "13",
+        "--parent",
+        "assistant",
+        "--goal",
+        "g",
+    ]));
+    let ls = stdout_of(&lab.plete(&["task", "ls"]));
+    assert!(ls.contains("#13✓"), "{ls}");
+    let shown = lab.plete(&["task", "show", "done"]);
+    assert!(shown.status.success(), "{}", stderr_of(&shown));
+    let show = stdout_of(&shown);
+    assert!(show.contains("— closed (completed)"), "{show}");
+    let json = stdout_of(&lab.plete(&["task", "show", "done", "--json"]));
+    assert!(
+        json.contains("\"number\": 13") && json.contains("\"state\": \"closed\""),
+        "{json}"
+    );
+    assert!(json.contains("\"repo\": \"acme/widget\""), "{json}");
+    let tree = stdout_of(&lab.plete(&["task", "tree", "--json"]));
+    assert!(
+        tree.contains("\"issue\"") && tree.contains("issues/13"),
+        "{tree}"
+    );
 }

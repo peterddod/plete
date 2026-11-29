@@ -704,9 +704,7 @@ fn unarchive_refusal_in(conn: &Connection, id: &str, fan_out: Option<u32>) -> Re
         )
         .optional()?;
     if let Some((repo_id, number)) = issue {
-        if let Some(holder) =
-            super::issues::live_holder_in(conn, &repo_id, number as u64, id)?
-        {
+        if let Some(holder) = super::issues::live_holder_in(conn, &repo_id, number as u64, id)? {
             bail!(
                 "{} cannot be unarchived: task {holder} holds {}#{number}",
                 task.slug,
