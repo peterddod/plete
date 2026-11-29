@@ -146,6 +146,7 @@ pub fn row_of(repo_id: &str, issue: &Issue, etag: Option<String>) -> IssueRow {
         state_reason: issue.state_reason.clone(),
         checked_at: now_secs(),
         etag,
+        created_by_plete: false,
     }
 }
 

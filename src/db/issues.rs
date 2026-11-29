@@ -23,6 +23,9 @@ pub struct IssueRow {
     /// Unix seconds of the last read; 0 when never.
     pub checked_at: i64,
     pub etag: Option<String>,
+    /// plete made the issue (`task new --issue` with no number), as against
+    /// linking one that was there.
+    pub created_by_plete: bool,
 }
 
 impl IssueRow {
@@ -44,7 +47,7 @@ impl IssueRow {
 }
 
 const COLUMNS: &str =
-    "repo_id, number, issue_id, url, title, state, state_reason, checked_at, etag";
+    "repo_id, number, issue_id, url, title, state, state_reason, checked_at, etag, created_by_plete";
 
 fn from_row(row: &Row<'_>, at: usize) -> rusqlite::Result<IssueRow> {
     Ok(IssueRow {
@@ -57,6 +60,7 @@ fn from_row(row: &Row<'_>, at: usize) -> rusqlite::Result<IssueRow> {
         state_reason: row.get(at + 6)?,
         checked_at: row.get(at + 7)?,
         etag: row.get(at + 8)?,
+        created_by_plete: row.get::<_, i64>(at + 9)? != 0,
     })
 }
 
@@ -92,13 +96,14 @@ impl Database {
         tx.execute(
             &format!(
                 "INSERT INTO task_issues (task_id, {COLUMNS})
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  ON CONFLICT(task_id) DO UPDATE SET
                    repo_id = excluded.repo_id, number = excluded.number,
                    issue_id = excluded.issue_id, url = excluded.url,
                    title = excluded.title, state = excluded.state,
                    state_reason = excluded.state_reason,
-                   checked_at = excluded.checked_at, etag = excluded.etag"
+                   checked_at = excluded.checked_at, etag = excluded.etag,
+                   created_by_plete = excluded.created_by_plete"
             ),
             params![
                 task_id,
@@ -110,7 +115,8 @@ impl Database {
                 row.state,
                 row.state_reason,
                 row.checked_at,
-                row.etag
+                row.etag,
+                row.created_by_plete
             ],
         )?;
         tx.commit()?;
@@ -216,6 +222,7 @@ mod tests {
             state_reason: None,
             checked_at: 5,
             etag: None,
+            created_by_plete: false,
         }
     }
 
@@ -261,6 +268,28 @@ mod tests {
     }
 
     #[test]
+    fn created_by_plete_is_kept_and_a_link_is_not_marked() {
+        let (_d, db) = open();
+        task(&db, "a");
+        task(&db, "b");
+        db.link_issue(
+            "a",
+            &IssueRow {
+                created_by_plete: true,
+                ..issue(12)
+            },
+        )
+        .unwrap();
+        db.link_issue("b", &issue(13)).unwrap();
+        assert!(db.task_issue("a").unwrap().unwrap().created_by_plete);
+        assert!(!db.task_issue("b").unwrap().unwrap().created_by_plete);
+        // A read keeps the mark.
+        db.update_issue_state("a", "t", "closed", None, 9, None)
+            .unwrap();
+        assert!(db.task_issue("a").unwrap().unwrap().created_by_plete);
+    }
+
+    #[test]
     fn a_read_updates_the_state_and_keeps_the_etag_it_was_not_given() {
         let (_d, db) = open();
         task(&db, "a");
@@ -275,6 +304,7 @@ mod tests {
             ("new", "closed", 10)
         );
         assert_eq!(row.etag.as_deref(), Some("W/\"1\""));
+        assert!(!row.created_by_plete);
         db.touch_issue("a", 20).unwrap();
         assert_eq!(db.task_issue("a").unwrap().unwrap().checked_at, 20);
     }
