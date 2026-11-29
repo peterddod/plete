@@ -696,6 +696,24 @@ fn unarchive_refusal_in(conn: &Connection, id: &str, fan_out: Option<u32>) -> Re
     let Some(task) = get_task_in(conn, id)? else {
         bail!("task {id} is not in the index");
     };
+    let issue: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT repo_id, number FROM task_issues WHERE task_id = ?1",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((repo_id, number)) = issue {
+        if let Some(holder) =
+            super::issues::live_holder_in(conn, &repo_id, number as u64, id)?
+        {
+            bail!(
+                "{} cannot be unarchived: task {holder} holds {}#{number}",
+                task.slug,
+                repo_id.strip_prefix("github.com/").unwrap_or(&repo_id)
+            );
+        }
+    }
     let Some(parent_id) = &task.parent_id else {
         return Ok(());
     };
