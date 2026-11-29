@@ -1,0 +1,25 @@
+[
+  {
+    "id": "300",
+    "unread": true,
+    "reason": "state_change",
+    "updated_at": "2026-10-10T12:10:00Z",
+    "last_read_at": null,
+    "subject": {
+      "title": "Widen the widget",
+      "url": "https://api.github.com/repos/acme/api/issues/12",
+      "latest_comment_url": "https://api.github.com/repos/acme/api/issues/12",
+      "type": "Issue"
+    },
+    "repository": {
+      "id": 1,
+      "name": "api",
+      "full_name": "acme/api",
+      "private": false,
+      "owner": { "login": "acme" },
+      "html_url": "https://github.com/acme/api"
+    },
+    "url": "https://api.github.com/notifications/threads/300",
+    "subscription_url": "https://api.github.com/notifications/threads/300/subscription"
+  }
+]

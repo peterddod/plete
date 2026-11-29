@@ -605,6 +605,40 @@ pub fn attach_sub_issue(dir: &Path, repo: &str, parent: u64, sub_issue_id: i64) 
     .map(|_| ())
 }
 
+/// Comment `body` on issue `number` of `repo`.
+pub fn issue_comment(dir: &Path, repo: &str, number: u64, body: &str) -> Result<()> {
+    gh_ok(
+        dir,
+        &[
+            "api",
+            "-X",
+            "POST",
+            &format!("repos/{repo}/issues/{number}/comments"),
+            "-f",
+            &format!("body={body}"),
+        ],
+    )
+    .map(|_| ())
+}
+
+/// Close issue `number` of `repo` as completed; the issue as it is now.
+pub fn issue_close(dir: &Path, repo: &str, number: u64) -> Result<Issue> {
+    let text = gh_ok(
+        dir,
+        &[
+            "api",
+            "-X",
+            "PATCH",
+            &format!("repos/{repo}/issues/{number}"),
+            "-f",
+            "state=closed",
+            "-f",
+            "state_reason=completed",
+        ],
+    )?;
+    serde_json::from_str(&text).context("parse the closed issue")
+}
+
 /// What the signed-in user may do in `repo` (`owner/name`): `ADMIN`,
 /// `MAINTAIN`, `WRITE`, `TRIAGE`, `READ`.
 pub fn repo_permission(dir: &Path, repo: &str) -> Result<String> {
@@ -891,6 +925,16 @@ pub fn delete_remote_branch(repo_dir: &Path, branch: &str) -> Result<()> {
 /// Open the PR in the browser, through `gh` so its browser setting applies.
 pub fn open_in_browser(repo_dir: &Path, number: u64) -> Result<()> {
     gh_ok(repo_dir, &["pr", "view", &number.to_string(), "--web"]).map(|_| ())
+}
+
+/// Open issue `number` of `repo` in the browser, through `gh` so its browser
+/// setting applies.
+pub fn open_issue(dir: &Path, repo: &str, number: u64) -> Result<()> {
+    gh_ok(
+        dir,
+        &["issue", "view", &number.to_string(), "-R", repo, "--web"],
+    )
+    .map(|_| ())
 }
 
 #[derive(Deserialize)]

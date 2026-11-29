@@ -566,6 +566,7 @@ mod tests {
             last_activity: 0,
             size: None,
             report: None,
+            issue: None,
             unanchored: false,
         }
     }

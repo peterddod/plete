@@ -89,6 +89,8 @@ plete task open fix-login                 # the task's agent, in tmux (started i
 plete task new fix-x --prompt "Fix X"     # …and start its agent on a brief
 plete task new fix-y --pr ask             # its PR policy: auto, draft or ask (see [tasks] pr)
 plete task new fix-12 --repo api --issue 12  # link GitHub issue api#12 (or o/r#12, or its URL); branch 12-fix-12
+plete task new fix-13 --repo api --issue --prompt "Fix 13"  # make the issue (needs issue.create), then link it
+plete task archive fix-12 --close-issue  # a done task: comment on its issue and close it (--comment-issue: just comment)
 plete task send fix-login "add tests too" # message the task's agent
 plete task interrupt fix-login            # end the agent's current turn, keeping its session
 plete task restart fix-login [--force]    # end the agent and resume its conversation in a new one
@@ -691,6 +693,7 @@ read from its files on a thread of its own, like the statuses.
 | `A` | list the archived tasks instead of the active ones, and back |
 | `D` | delete the task, after listing any work that would be lost; a task with tasks under it takes them along, after one listing for them all |
 | `S` | copy the task's project files in again |
+| `B` | open the task's GitHub issue in the browser (`gh issue view --web`); its number is in the row (dim once closed), the issue in the line under it |
 | `p` | the task's pull requests: state, size and title (a link); `⏎` or `o` opens one in the browser, `v` in the review viewer |
 | `v` | the task's pull request in the review viewer: the task's one open PR, else the `p` list to pick one |
 | `c` | talk to the assistant: attach to its most recently active session, starting one if need be |
@@ -1145,6 +1148,18 @@ one it is refused with that reason and no task is made, and linking an existing 
 `gh`, nothing is made; if making the task then fails, the error names the issue that was made (kept, never
 closed). plete never creates or applies GitHub labels; an issue it made is marked in its own index
 (`created_by_plete`), which `task show` ("created by plete") and `task show --json` report.
+
+**State and archiving.** A closed issue shows in `task ls` (`#12✓`), `task show` and the TUI; it never archives or
+stops the task. Its state is refreshed from what plete already sees: a notification of kind issue `state_change`
+for an issue a live task holds (a single read, no assistant event), a PR of the task merging or closing in
+`plete watch`, and the on-demand, 10-minute-throttled read in `task show`; no new polling. `plete task archive
+<task> [--comment-issue | --close-issue]` (default `[tasks] on_archive_issue = "none" | "comment" | "close"`) acts
+only when the task is done (one of its recorded PRs is merged, or its last report is `done`), the caller holds
+`issue.create`, the repository is writable and the issue open: `comment` says "Task <name> is done." (with the
+merged PR's link), `close` also closes it as completed. Anything else is a note and nothing is written, a GitHub
+failure is a warning that never blocks the archive, `--recursive` applies to each task archived, and `task delete`
+never touches the issue. (The TUI's archive key does not write to the issue.) In the TUI, a task's row shows the
+issue number (dim once closed) and its detail line the issue; `B` opens it in the browser.
 
 **Sub-issues and sub-tasks.** The issue tree and the task tree follow each other.
 
@@ -2509,6 +2524,8 @@ v0.14.0: #105, #107–#129.
 | `[tasks] pr` | `"draft"` | `"auto"`, `"ask"`; also per project |
 | `[models] assistant`, `manager`, `task`, `review` | the agent's own | |
 | `[assistant] push` | `false` | `true` pushes as before |
+| `[assistant] deny` | `[]` | `["issue.create"]` takes away what is on by default |
+| `[tasks] on_archive_issue` | `"none"` | `"comment"`, `"close"` |
 
 **Upgrading to v0.14.0:** the index moves from **schema v9 to v13** the first
 time any v0.14 command opens it, in four additive steps: **v10** a task's own
@@ -3850,6 +3867,7 @@ plete command bare: `for t in a b; do plete task archive $t --force; done` or
 
 ```toml
 [tasks]
+on_archive_issue = "none"  # `plete task archive` of a done task with an issue: "none", "comment" or "close"
 idle_report_mins = 10   # tell a task's parent when it sits idle this long
 max_depth = 5           # unset: no limit; set, a task sits at most this far below the assistant
 max_children = 6        # active tasks under one task (the assistant has no limit)

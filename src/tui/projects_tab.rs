@@ -210,6 +210,7 @@ mod tests {
             last_activity: last,
             size: None,
             report: None,
+            issue: None,
             unanchored: false,
         }
     }

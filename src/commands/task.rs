@@ -13,7 +13,7 @@ use crate::agent::{self, AgentSpec};
 use crate::assistant;
 use crate::cd;
 use crate::cli::Delegation;
-use crate::config::PrMode;
+use crate::config::{self, ArchiveIssue, PrMode};
 use crate::context::App;
 use crate::db::anchors::AnchorKind;
 use crate::db::issues::IssueRow;
@@ -1518,7 +1518,13 @@ pub fn open(app: &App, name: &str) -> Result<()> {
 /// its worktrees and agreed — or passed --force. Without a terminal there is
 /// no agreeing, only --force. With `recursive`, every active task under it
 /// is archived first, leaves first, after one confirm for them all.
-pub fn archive(app: &App, name: &str, force: bool, recursive: bool) -> Result<()> {
+pub fn archive(
+    app: &App,
+    name: &str,
+    force: bool,
+    recursive: bool,
+    on_issue: Option<config::ArchiveIssue>,
+) -> Result<()> {
     // A subtree teardown names its root exactly, as delete does: with
     // --force nothing asks, so a stale name must not land on a task it is
     // only a prefix of.
@@ -1528,7 +1534,7 @@ pub fn archive(app: &App, name: &str, force: bool, recursive: bool) -> Result<()
     };
     let called = called(app, &task);
     if recursive {
-        return archive_subtree(app, &task, force);
+        return archive_subtree(app, &task, force, on_issue);
     }
     // Before asking, not after: the answer would count for nothing.
     app.db.check_archive(&task.id)?;
@@ -1539,11 +1545,17 @@ pub fn archive(app: &App, name: &str, force: bool, recursive: bool) -> Result<()
     let warnings = tasks::archive(app, &task, false)?;
     warn_all(&warnings);
     eprintln!("plete: archived task {}", called);
+    archive_issues(app, std::slice::from_ref(&task), on_issue);
     Ok(())
 }
 
 /// [`archive`] `task` and every active task under it (M23).
-fn archive_subtree(app: &App, task: &TaskRecord, force: bool) -> Result<()> {
+fn archive_subtree(
+    app: &App,
+    task: &TaskRecord,
+    force: bool,
+    on_issue: Option<config::ArchiveIssue>,
+) -> Result<()> {
     let called = called(app, task);
     if task.kind == TaskKind::Assistant {
         bail!("the assistant cannot be archived");
@@ -1584,7 +1596,116 @@ fn archive_subtree(app: &App, task: &TaskRecord, force: bool) -> Result<()> {
         "plete: archived task {called} and {} under it",
         tasks::plural(nodes.len() - 1, "task")
     );
+    archive_issues(app, &nodes, on_issue);
     Ok(())
+}
+
+/// What archiving does to issues: the flag, else `[tasks] on_archive_issue`,
+/// else nothing.
+fn archive_mode(app: &App, flag: Option<ArchiveIssue>) -> ArchiveIssue {
+    flag.or(app.config.tasks.on_archive_issue)
+        .unwrap_or(ArchiveIssue::None)
+}
+
+/// What archiving does to each of `nodes`' issues, as `on_issue` (the flag),
+/// else `[tasks] on_archive_issue`, says. Never an error: whatever cannot be
+/// done is a note, whatever GitHub refuses a warning. Never on delete.
+fn archive_issues(app: &App, nodes: &[TaskRecord], on_issue: Option<ArchiveIssue>) {
+    let mode = archive_mode(app, on_issue);
+    if mode == ArchiveIssue::None {
+        return;
+    }
+    let Ok(caller) = permissions::caller(app) else {
+        return;
+    };
+    for task in nodes {
+        match archive_issue(app, &caller, task, mode) {
+            Ok(Some(line)) => eprintln!("plete: {line}"),
+            Ok(None) => {}
+            Err(e) => eprintln!("plete: warning: task {}'s issue: {e:#}", task.slug),
+        }
+    }
+}
+
+/// Comment on (and with `Close`, close) the issue of archived `task`, when
+/// it is done and the caller may. The line to tell of what was done, or why
+/// nothing was.
+fn archive_issue(
+    app: &App,
+    caller: &Caller,
+    task: &TaskRecord,
+    mode: ArchiveIssue,
+) -> Result<Option<String>> {
+    let Some(row) = app.db.task_issue(&task.id)? else {
+        return Ok(None);
+    };
+    let short = row.short();
+    let merged = app
+        .db
+        .list_task_prs(&task.id)?
+        .into_iter()
+        .find(|pr| pr.state.eq_ignore_ascii_case("merged"));
+    let reported_done = app
+        .db
+        .last_own_report(&task.id)?
+        .is_some_and(|r| r.kind == crate::db::tasks::ReportKind::Done);
+    if merged.is_none() && !reported_done {
+        return Ok(Some(format!(
+            "note: task {} is not done (no merged PR, and its last report is not `done`), so nothing was written to {short}",
+            task.slug
+        )));
+    }
+    if !permissions::may_create_issues(app, caller) {
+        return Ok(Some(format!(
+            "note: nothing was written to {short}: it takes `issue.create`, which you do not hold"
+        )));
+    }
+    if row.closed() {
+        return Ok(Some(format!(
+            "note: {short} is closed already; nothing was written"
+        )));
+    }
+    let dir = Path::new(".");
+    let permission = github::repo_permission(dir, row.repo())?;
+    if !github::can_write(&permission) {
+        return Ok(Some(format!(
+            "note: {} is read-only for you ({permission}); nothing was written to {short}",
+            row.repo()
+        )));
+    }
+    let verb = match mode {
+        ArchiveIssue::Close => "commented on and closed",
+        _ => "commented on",
+    };
+    let authorized = permissions::authorize_issue_create(
+        app,
+        caller,
+        format!("{verb} {short} as task {} was archived", task.slug),
+    )?;
+    let mut body = format!("Task {} is done.", task.name);
+    if let Some(pr) = &merged {
+        body.push_str(&format!("\n\nMerged: {}", pr.url));
+    }
+    let result = (|| -> Result<()> {
+        github::issue_comment(dir, row.repo(), row.number, &body)?;
+        if mode == ArchiveIssue::Close {
+            let closed = github::issue_close(dir, row.repo(), row.number)?;
+            app.db.update_issue_state(
+                &task.id,
+                &closed.title,
+                &closed.state,
+                closed.state_reason.as_deref(),
+                now_secs(),
+                None,
+            )?;
+        }
+        Ok(())
+    })();
+    if let Some(authorized) = authorized {
+        authorized.record(result.as_ref().err().map(|e| format!("{e:#}")));
+    }
+    result?;
+    Ok(Some(format!("{verb} {short}")))
 }
 
 /// Bring an archived task back; with `recursive`, every archived task under
@@ -2207,6 +2328,227 @@ mod tests {
         // An explicit --parent wins, said or not.
         assert_eq!(by(&Caller::User, 1, Some("x")), None);
         assert_eq!(by(&Caller::User, 1, Some("c")), None);
+    }
+
+    /// Task `t` (under the assistant) holding acme/widget#12, `closed` or
+    /// not, with a merged PR when `merged`, a `done` report when `reported`.
+    fn archive_lab(merged: bool, reported: bool, closed: bool) -> (tempfile::TempDir, App) {
+        let (dir, app, _m) = up_lab();
+        let root = app.db.get_assistant_task().unwrap().unwrap();
+        let t = TaskRecord {
+            id: "t-id".into(),
+            slug: "t".into(),
+            name: "t".into(),
+            project: None,
+            kind: TaskKind::Work,
+            state: TaskState::Archived,
+            created_at: 1,
+            last_activity: 1,
+            parent_id: Some(root.id.clone()),
+            placement: crate::placement::Placement::Local,
+            run_state: crate::db::tasks::RunState::Run,
+            run_state_by: None,
+            max_children: None,
+        };
+        app.db.insert_task(&t).unwrap();
+        let mut row = issues::row_of(
+            "github.com/acme/widget",
+            &serde_json::from_str(
+                r#"{"id":9012,"number":12,"title":"t","state":"open","html_url":"https://github.com/acme/widget/issues/12"}"#,
+            )
+            .unwrap(),
+            None,
+        );
+        if closed {
+            row.state = "closed".into();
+        }
+        app.db.link_issue("t-id", &row).unwrap();
+        if merged {
+            app.db
+                .upsert_task_pr(&crate::db::tasks::TaskPrRecord {
+                    task_id: "t-id".into(),
+                    repo_id: "github.com/acme/widget".into(),
+                    number: 7,
+                    title: "pr".into(),
+                    url: "https://github.com/acme/widget/pull/7".into(),
+                    state: "MERGED".into(),
+                    is_draft: false,
+                    additions: 0,
+                    deletions: 0,
+                    updated_at: "2026-10-10T00:00:00Z".into(),
+                })
+                .unwrap();
+        }
+        if reported {
+            app.db
+                .insert_report(
+                    "t-id",
+                    &root.id,
+                    crate::db::tasks::ReportKind::Done,
+                    "ok",
+                    5,
+                )
+                .unwrap();
+        }
+        (dir, app)
+    }
+
+    fn archive_fake(permission: &str) -> crate::fake_gh::FakeGh {
+        crate::fake_gh::FakeGh::new()
+            .on(
+                "repo view acme/widget --json viewerPermission",
+                &format!("{{\"viewerPermission\":\"{permission}\"}}"),
+            )
+            .on("api -X POST repos/acme/widget/issues/12/comments *", "{}")
+            .on(
+                "api -X PATCH repos/acme/widget/issues/12 *",
+                r#"{"id":9012,"number":12,"title":"t","state":"closed","state_reason":"completed","html_url":"https://github.com/acme/widget/issues/12"}"#,
+            )
+    }
+
+    fn archived_issue(
+        app: &App,
+        caller: &Caller,
+        mode: ArchiveIssue,
+        fake: crate::fake_gh::FakeGh,
+    ) -> (Result<Option<String>>, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = fake.install(dir.path());
+        github::GH_PROGRAM.with(|p| *p.borrow_mut() = Some(gh.program()));
+        let task = app.db.get_task("t-id").unwrap().unwrap();
+        let out = archive_issue(app, caller, &task, mode);
+        github::GH_PROGRAM.with(|p| *p.borrow_mut() = None);
+        (out, gh.calls())
+    }
+
+    #[test]
+    fn the_archive_mode_is_the_flag_then_the_config_then_none() {
+        let (_d, mut app, _m) = up_lab();
+        assert_eq!(archive_mode(&app, None), ArchiveIssue::None);
+        let config: crate::config::Config =
+            toml::from_str("[tasks]\non_archive_issue = \"comment\"\n").unwrap();
+        app.config.tasks = config.tasks;
+        assert_eq!(archive_mode(&app, None), ArchiveIssue::Comment);
+        assert_eq!(
+            archive_mode(&app, Some(ArchiveIssue::Close)),
+            ArchiveIssue::Close
+        );
+        let bad =
+            toml::from_str::<crate::config::Config>("[tasks]\non_archive_issue = \"delete\"\n");
+        assert!(bad.is_err());
+        // Left unset, nothing is written back.
+        let out = toml::to_string_pretty(&crate::config::Config::default()).unwrap();
+        assert!(!out.contains("on_archive_issue"), "{out}");
+    }
+
+    #[test]
+    fn archiving_a_done_task_comments_and_closes_as_asked() {
+        for (merged, reported) in [(true, false), (false, true)] {
+            let (_d, app) = archive_lab(merged, reported, false);
+            let (out, calls) = archived_issue(
+                &app,
+                &Caller::User,
+                ArchiveIssue::Comment,
+                archive_fake("WRITE"),
+            );
+            assert_eq!(out.unwrap().as_deref(), Some("commented on acme/widget#12"));
+            assert_eq!(calls.len(), 2, "{calls:?}");
+            assert!(
+                calls[1].contains("issues/12/comments")
+                    && calls[1].contains("body=Task t is done.")
+            );
+            assert_eq!(
+                calls[1].contains("Merged: https://github.com/acme/widget/pull/7"),
+                merged
+            );
+            assert!(!app.db.task_issue("t-id").unwrap().unwrap().closed());
+
+            let (_d, app) = archive_lab(merged, reported, false);
+            let (out, calls) = archived_issue(
+                &app,
+                &Caller::User,
+                ArchiveIssue::Close,
+                archive_fake("MAINTAIN"),
+            );
+            assert_eq!(
+                out.unwrap().as_deref(),
+                Some("commented on and closed acme/widget#12")
+            );
+            assert_eq!(calls.len(), 3, "{calls:?}");
+            assert!(calls[2].contains("-X PATCH") && calls[2].contains("state=closed"));
+            assert!(calls[2].contains("state_reason=completed"));
+            let row = app.db.task_issue("t-id").unwrap().unwrap();
+            assert_eq!(
+                (row.closed(), row.state_reason.as_deref()),
+                (true, Some("completed"))
+            );
+        }
+    }
+
+    #[test]
+    fn archiving_writes_nothing_when_it_is_not_done_or_cannot() {
+        let none = |why: &str, (out, calls): (Result<Option<String>>, Vec<String>)| {
+            let line = out.unwrap().unwrap();
+            assert!(
+                line.starts_with("note:") && line.contains(why),
+                "{why}: {line}"
+            );
+            assert!(
+                calls
+                    .iter()
+                    .all(|c| !c.contains("POST") && !c.contains("PATCH")),
+                "{why}: {calls:?}"
+            );
+        };
+        for mode in [ArchiveIssue::Comment, ArchiveIssue::Close] {
+            // Not done: no merged PR and no done report; GitHub is not even asked.
+            let (_d, app) = archive_lab(false, false, false);
+            let out = archived_issue(&app, &Caller::User, mode, archive_fake("WRITE"));
+            assert!(out.1.is_empty(), "{:?}", out.1);
+            none("not done", out);
+            // Read-only repo.
+            let (_d, app) = archive_lab(true, false, false);
+            none(
+                "read-only",
+                archived_issue(&app, &Caller::User, mode, archive_fake("READ")),
+            );
+            // Already closed.
+            let (_d, app) = archive_lab(true, false, true);
+            none(
+                "closed already",
+                archived_issue(&app, &Caller::User, mode, archive_fake("WRITE")),
+            );
+            // The assistant with `issue.create` denied.
+            let (_d, mut app) = archive_lab(true, false, false);
+            app.config.assistant.deny = vec!["issue.create".into()];
+            let out = archived_issue(&app, &Caller::Root, mode, archive_fake("WRITE"));
+            assert!(out.1.is_empty(), "no cap, no call: {:?}", out.1);
+            none("issue.create", out);
+        }
+        // `None` is no mode here: the caller returns before this runs.
+    }
+
+    #[test]
+    fn a_github_failure_is_an_error_for_the_caller_to_warn_of_and_a_task_with_no_issue_is_skipped()
+    {
+        let (_d, app) = archive_lab(true, false, false);
+        let fake = crate::fake_gh::FakeGh::new()
+            .on(
+                "repo view acme/widget --json viewerPermission",
+                "{\"viewerPermission\":\"WRITE\"}",
+            )
+            .fail(
+                "api -X POST repos/acme/widget/issues/12/comments *",
+                "gh: HTTP 500",
+            );
+        let (out, _) = archived_issue(&app, &Caller::User, ArchiveIssue::Close, fake);
+        assert!(format!("{:#}", out.unwrap_err()).contains("500"));
+        assert!(!app.db.task_issue("t-id").unwrap().unwrap().closed());
+        // `archive_issues` turns it into a warning and returns; with the
+        // default (`none`), and for a task with no issue, it does nothing.
+        let task = app.db.get_task("c-id").unwrap().unwrap();
+        archive_issues(&app, std::slice::from_ref(&task), Some(ArchiveIssue::Close));
+        archive_issues(&app, &[], None);
     }
 
     #[test]

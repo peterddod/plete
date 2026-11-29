@@ -165,6 +165,9 @@ pub struct TaskRow {
     /// Its agent runs without plete knowing its process, as the last poll
     /// found ([`runtime::unanchored`]).
     pub unanchored: bool,
+    /// The GitHub issue it is linked to, as last read (no call is made to
+    /// draw it).
+    pub issue: Option<crate::db::issues::IssueRow>,
 }
 
 impl TaskRow {
@@ -846,6 +849,10 @@ pub enum Action {
     OpenPr {
         repo_id: String,
         number: u64,
+    },
+    /// `B`: the task's issue in the browser.
+    OpenIssue {
+        task_id: String,
     },
     /// `v`: the task's PR in the review viewer.
     ReviewViewer {
@@ -2097,6 +2104,16 @@ impl TasksUi {
                 None
             }
             KeyCode::Char('r') => Some(Action::Refresh),
+            KeyCode::Char('B') => match self.selected_row() {
+                Some(row) if row.issue.is_some() => Some(Action::OpenIssue {
+                    task_id: row.task.id.clone(),
+                }),
+                Some(_) => {
+                    self.set_status("this task has no GitHub issue");
+                    None
+                }
+                None => None,
+            },
             KeyCode::Char('c') => Some(Action::Chat(ChatSession::Latest)),
             KeyCode::Char('C') => Some(Action::AssistantSessions),
             KeyCode::Char('t') => {
@@ -4552,6 +4569,22 @@ impl Screen<'_> {
                         .set_status(format!("could not open #{number}: {e:#}")),
                 }
             }
+            Action::OpenIssue { task_id } => {
+                let Some(issue) = app.db.task_issue(&task_id)? else {
+                    self.ui.set_status("this task has no GitHub issue");
+                    return Ok(());
+                };
+                let short = issue.short();
+                let opened = self
+                    .progress("opening the browser", || {
+                        github::open_issue(Path::new("."), issue.repo(), issue.number)
+                    })
+                    .and_then(|inner| inner);
+                match opened {
+                    Ok(()) => self.ui.set_status(format!("opened {short} in the browser")),
+                    Err(e) => self.ui.set_status(format!("could not open {short}: {e:#}")),
+                }
+            }
             Action::ReviewViewer { task_id } => self.review_viewer(&task_id)?,
             Action::ViewPr {
                 task_id,
@@ -5916,6 +5949,7 @@ fn task_row(app: &App, task: TaskRecord) -> Result<TaskRow> {
         last_activity: task.last_activity,
         size: None,
         unanchored: false,
+        issue: app.db.task_issue(&task.id)?,
         report: match task.parent_id {
             Some(_) => app.db.last_report(&task.id)?,
             None => None,
@@ -6252,6 +6286,7 @@ mod tests {
             last_activity: last,
             size: None,
             report: None,
+            issue: None,
             unanchored: false,
         }
     }

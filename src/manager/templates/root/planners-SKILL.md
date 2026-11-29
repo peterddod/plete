@@ -31,6 +31,12 @@ manager was; `plete manager new` still makes one, as a deprecated alias.)
   planner is shown them at every session, with its tasks and their last
   reports.
 - Other profiles (`plete agents ls`) work the same way: `--agent <name>`.
+- To have the planner file and link GitHub issues for its tasks, grant it
+  `issue.create` (`--allow task.create,issue.create`; a task has it only if
+  its parent grants it, and you hold it unless `[assistant] deny` lists it).
+  Under a planner linked to an issue, each task it makes with a `--repo` gets
+  a sub-issue of it (`--no-issue` skips that), so the issue tree and the
+  task tree match.
 
 ## Watching
 

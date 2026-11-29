@@ -124,7 +124,9 @@ each agent at launch).
 ### 6. The assistant
 
 - `[assistant] allow`: go capability by capability, saying what each lets
-  the assistant do; nothing is allowed until listed.
+  the assistant do; nothing is allowed until listed, except `issue.create`
+  (making GitHub issues for tasks), which the assistant holds unless
+  `[assistant] deny = ["issue.create"]` says otherwise.
 - `notify`: a notification for each action it takes.
 - `[[assistant.rules]]`: what `{name} watch` does with each kind of GitHub
   event.
@@ -133,7 +135,8 @@ each agent at launch).
 
 - `[tasks]`: `default_budget`, `max_depth` (unset: no limit),
   `max_children`, `max_live`, `default_allow`, `held`, `idle_report_mins`,
-  beside `pr`. Unset, a new task is granted every capability, held ones
+  and `on_archive_issue` (`none`, `comment` or `close`: what archiving a
+  done task does to its GitHub issue), beside `pr`. Unset, a new task is granted every capability, held ones
   included (each list above it still cuts it); setting `default_allow`
   restricts that, as does `--allow`. `held` capabilities are logged and
   notified when a grant names them. Any task under the assistant holding

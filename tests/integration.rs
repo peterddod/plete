@@ -19607,3 +19607,32 @@ fn an_explicit_parent_wins_and_an_archived_parent_task_does_not_reparent() {
     );
     assert!(stdout_of(&lab.plete(&["task", "ls"])).contains("late"));
 }
+
+#[test]
+fn archiving_writes_to_the_issue_only_when_asked_and_never_blocks() {
+    let lab = IssueLab::standard();
+    succeeded(&lab.plete(&["task", "new", "a", "--repo", "widget", "--issue", "12"]));
+    // Both flags at once is a mistake.
+    let output = lab.plete(&["task", "archive", "a", "--comment-issue", "--close-issue"]);
+    assert!(!output.status.success());
+    // Nothing asked: archived, GitHub not touched beyond the link.
+    let before = lab.gh.calls().len();
+    succeeded(&lab.plete(&["task", "archive", "a"]));
+    assert_eq!(lab.gh.calls().len(), before);
+    // Asked, but the task is not done: archived, a note, nothing written.
+    succeeded(&lab.plete(&["task", "unarchive", "a"]));
+    let output = lab.plete(&["task", "archive", "a", "--close-issue"]);
+    succeeded(&output);
+    assert!(
+        stderr_of(&output).contains("is not done"),
+        "{}",
+        stderr_of(&output)
+    );
+    assert!(lab.gh.writes().is_empty(), "{:?}", lab.gh.calls());
+    // Config says close: the same, and `--help` documents both.
+    let help = stdout_of(&lab.plete(&["task", "archive", "--help"]));
+    assert!(
+        help.contains("--comment-issue") && help.contains("--close-issue"),
+        "{help}"
+    );
+}

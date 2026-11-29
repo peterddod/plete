@@ -65,6 +65,7 @@ pub const HELP: &[(&str, &str)] = &[
         "delete the task, and the tasks under it, after listing any work that would go",
     ),
     ("S", "copy the task's project files in again"),
+    ("B", "open the task's GitHub issue in the browser"),
     ("", ""),
     (
         "c",
@@ -120,6 +121,7 @@ pub const HELP: &[(&str, &str)] = &[
 
 /// The agents view's key list (Q21, Q22).
 pub const HELP_AGENTS: &[(&str, &str)] = &[
+    ("B", "open the task's GitHub issue in the browser"),
     (
         "⏎",
         "attach to the node's agent; on the assistant, pick one of its sessions",
@@ -416,6 +418,9 @@ fn row_hints(ui: &TasksUi) -> Vec<&'static str> {
             }
             hints.push(a_toggle);
             hints.push("n new");
+            if row.is_some_and(|row| row.issue.is_some()) {
+                hints.push("B issue");
+            }
             if row.is_some() {
                 hints.extend(["D delete", "p PRs", "v diff"]);
                 if row.is_some_and(|row| row.task.project.is_some()) {
@@ -1245,6 +1250,17 @@ fn snippet(row: &TaskRow) -> String {
         .unwrap_or_default()
 }
 
+/// The issue as the row's detail line says it: `o/r#12 "title" — open`, its
+/// title written by someone else, so without control characters.
+fn issue_detail(issue: &crate::db::issues::IssueRow) -> String {
+    format!(
+        "{} \"{}\" — {}",
+        issue.short(),
+        printable(&issue.title),
+        crate::issues::state_text(issue)
+    )
+}
+
 /// What to do about the selected task's agent, when plete refuses its
 /// commands for want of a record of starting it.
 pub fn unanchored_hint(row: Option<&TaskRow>) -> Option<String> {
@@ -1270,19 +1286,34 @@ fn row_lines(
 ) -> Vec<Line<'static>> {
     let (tag, tag_color) = tag();
     let (status, color) = row_status(row, rolled);
+    // Its issue's number sits at the end of the name's cell, dim once the
+    // issue is closed: the name gives up the room, the columns stay put.
+    let issue = row.issue.as_ref().map(|issue| {
+        let color = match issue.closed() {
+            true => Color::DarkGray,
+            false => Color::Green,
+        };
+        (format!(" #{}", issue.number), color)
+    });
+    let name_room = columns
+        .name
+        .saturating_sub(issue.as_ref().map_or(0, |(text, _)| text.width()));
     let mut first = vec![
         Span::styled(tag, Style::default().fg(tag_color)),
         Span::styled(
-            format!(" {}", cell(&printable(&row.task.name), columns.name)),
+            format!(" {}", cell(&printable(&row.task.name), name_room)),
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(
-            format!(" {}", cell(&status, columns.status)),
-            Style::default().fg(color),
-        ),
     ];
+    if let Some((text, color)) = issue {
+        first.push(Span::styled(text, Style::default().fg(color)));
+    }
+    first.push(Span::styled(
+        format!(" {}", cell(&status, columns.status)),
+        Style::default().fg(color),
+    ));
     if columns.project > 0 {
         first.push(Span::styled(
             format!(
@@ -1319,6 +1350,13 @@ fn row_lines(
     let width: usize = first.iter().map(|span| span.content.width()).sum();
     let room = width.saturating_sub(TAG + 1);
     let snippet = snippet(row);
+    let snippet = match &row.issue {
+        Some(issue) => match snippet.is_empty() {
+            true => issue_detail(issue),
+            false => format!("{} · {snippet}", issue_detail(issue)),
+        },
+        None => snippet,
+    };
     let second = match path {
         Some(path) if snippet.is_empty() => path.to_string(),
         Some(path) => format!("{path} · {snippet}"),
@@ -2722,6 +2760,7 @@ mod tests {
             last_activity: crate::worktrees::now_secs() - 120,
             size: Some(3 * 1024 * 1024),
             report: None,
+            issue: None,
             unanchored: false,
         }
     }
@@ -4272,6 +4311,106 @@ mod tests {
         assert!(screen.contains("the worklog"), "{screen}");
         assert!(!screen.contains("explore the task"), "{screen}");
         assert!(help(View::Active).iter().any(|(k, _)| *k == "e"));
+    }
+
+    fn issue_row(name: &str, number: u64, state: &str) -> TaskRow {
+        let mut r = row(name, None);
+        r.issue = Some(crate::db::issues::IssueRow {
+            repo_id: "github.com/acme/api".into(),
+            number,
+            issue_id: 1,
+            url: format!("https://github.com/acme/api/issues/{number}"),
+            title: "Widen it\u{7}".into(),
+            state: state.into(),
+            state_reason: (state == "closed").then(|| "completed".to_string()),
+            checked_at: 1,
+            etag: None,
+            created_by_plete: false,
+        });
+        r
+    }
+
+    #[test]
+    fn a_row_shows_its_issue_number_dim_when_closed_and_nothing_without_one() {
+        let color_of = |row: &TaskRow| {
+            row_lines(row, None, None, &Columns::for_width(130))[0]
+                .spans
+                .iter()
+                .find(|span| span.content.contains('#'))
+                .map(|span| (span.content.trim().to_string(), span.style.fg))
+        };
+        assert_eq!(
+            color_of(&issue_row("a", 12, "open")),
+            Some(("#12".to_string(), Some(Color::Green)))
+        );
+        assert_eq!(
+            color_of(&issue_row("b", 13, "closed")),
+            Some(("#13".to_string(), Some(Color::DarkGray)))
+        );
+        assert_eq!(color_of(&row("c", None)), None);
+
+        let mut ui = TasksUi::new(vec![issue_row("fix-login", 12, "open"), row("plain", None)]);
+        let screen = render(&mut ui, 130, 14);
+        let at = screen.iter().position(|l| l.contains("fix-login")).unwrap();
+        assert!(screen[at].contains("#12"), "{}", screen[at]);
+        // The detail line: the issue, its title without the control character.
+        assert!(
+            screen[at + 1].contains("acme/api#12 \"Widen it\" — open"),
+            "{}",
+            screen[at + 1]
+        );
+        let plain = screen.iter().position(|l| l.contains("plain")).unwrap();
+        assert!(!screen[plain].contains('#') && !screen[plain + 1].contains("acme/api#"));
+        let closed = issue_row("done", 13, "closed");
+        assert_eq!(
+            issue_detail(closed.issue.as_ref().unwrap()),
+            "acme/api#13 \"Widen it\" — closed (completed)"
+        );
+    }
+
+    #[test]
+    fn b_opens_the_issue_of_the_task_under_the_cursor_and_says_when_there_is_none() {
+        let mut ui = TasksUi::new(vec![issue_row("a", 12, "open"), row("b", None)]);
+        let first = ui.selected_row().unwrap().task.id.clone();
+        assert_eq!(
+            ui.handle_key(KeyEvent::new(KeyCode::Char('B'), KeyModifiers::NONE)),
+            Some(crate::tui::tasks::Action::OpenIssue { task_id: first })
+        );
+        ui.selected = 1;
+        // The other has none: nothing to do, and it says so.
+        let other = ui.selected_row().unwrap().task.name.clone();
+        assert_eq!(other, "b");
+        assert_eq!(
+            ui.handle_key(KeyEvent::new(KeyCode::Char('B'), KeyModifiers::NONE)),
+            None
+        );
+        assert!(
+            ui.status_line.contains("no GitHub issue"),
+            "{}",
+            ui.status_line
+        );
+        // It is in the help of the views it works in, and the hints name it
+        // only on a row that has an issue.
+        for view in [View::Active, View::Agents] {
+            assert!(help(view).iter().any(|(k, _)| *k == "B"), "{view:?}");
+        }
+        ui.selected = 0;
+        assert!(row_hints(&ui).contains(&"B issue"));
+        ui.selected = 1;
+        assert!(!row_hints(&ui).contains(&"B issue"));
+    }
+
+    #[test]
+    fn the_issue_opens_through_gh_in_the_browser() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = crate::fake_gh::FakeGh::new()
+            .on("issue view 12 -R acme/api --web", "")
+            .install(dir.path());
+        crate::github::GH_PROGRAM.with(|p| *p.borrow_mut() = Some(gh.program()));
+        crate::github::open_issue(std::path::Path::new("."), "acme/api", 12).unwrap();
+        crate::github::GH_PROGRAM.with(|p| *p.borrow_mut() = None);
+        assert_eq!(gh.calls(), ["issue view 12 -R acme/api --web"]);
+        assert!(gh.writes().is_empty());
     }
 
     fn press(ui: &mut TasksUi, code: KeyCode) {

@@ -29,6 +29,11 @@ path print only that on stdout; plete says everything else on stderr.
   (comma-separated capabilities) and `--budget` (`2h`, `30m`, `20turns`,
   comma-separated) must fit within what you have; without them it gets
   plete's defaults, cut to what you have.
+- Under a task linked to a GitHub issue, a worker you make with a `--repo`
+  gets a sub-issue of it when you hold `issue.create` (`--no-issue` skips
+  it); `--issue 15` links an issue that exists, and its task is placed under
+  the task of its parent issue when that is in your subtree. A worker's
+  session is told to put `Closes o/r#N` in its PR.
 - `--pr auto|draft|ask` sets the worker's PR policy: a ready PR, a draft,
   or none until it asks. Without it the worker gets its project's or the
   config's (`draft` by default). Pass it on from your own brief when the

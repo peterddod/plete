@@ -39,6 +39,20 @@ says everything else on stderr.
   and `--done` give it a definition of done, shown to its agent each time a
   session starts. A `--repo` plete does
   not have yet is cloned only if `repo.clone` is in `[assistant] allow`.
+- Tie work to GitHub issues: `plete task new <name> --repo <r> --issue
+  --prompt "<brief>"` (a bare `--issue`, after the name) makes an issue in
+  the repo, assigned to the user and titled as the task, and links the task
+  to it; `--issue 12`, `--issue o/r#12` or its URL links one that exists and
+  writes nothing to GitHub (its text reaches the task fenced as untrusted
+  data). One live task holds an issue. The task's sessions are told to put
+  `Closes o/r#12` in their PR. A task made `--parent` a linked task gets a
+  sub-issue of its parent's (when it has a `--repo` and the repo is
+  writable; `--no-issue` skips it), and linking a sub-issue puts its task
+  under the task of its parent issue. Making issues needs `issue.create`,
+  which you hold unless `[assistant] deny` lists it; a task made with
+  `--parent` has it only if you grant it (`--allow issue.create`). plete
+  never makes or applies labels. `task show` and `task ls` show the issue,
+  and whether it is closed on GitHub; that never archives or stops the task.
 - `--agent <profile>` starts it as an agent profile (`plete agents ls`
   lists them; `plete agents show <name>` prints one): its instructions
   follow the brief, and its settings (model, grant, budget, skills…) are the
@@ -98,7 +112,12 @@ user with `plete report escalate <id>` (`plete report ls` lists them).
 ## Tidying away
 
 - `plete task archive <task> --force` frees a task's disk, keeping what
-  brings it back; `plete task unarchive <task>` brings it back.
+  brings it back; `plete task unarchive <task>` brings it back. For a done
+  task (a merged PR, or its last report is `done`) with an issue,
+  `--comment-issue` says so on the issue and `--close-issue` also closes it
+  as completed (`[tasks] on_archive_issue` sets the default; it needs
+  `issue.create`, a writable repo and an open issue, and a GitHub failure
+  never blocks the archive).
 - `plete task delete <task> --force` deletes a task and everything in it.
   Only ever when the user asked for that task to go.
 

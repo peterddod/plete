@@ -584,6 +584,15 @@ pub enum TaskCommands {
         /// Archive every active task under it too, leaves first, asking once
         #[arg(short, long)]
         recursive: bool,
+        /// Say on the issue a done task is linked to that it is done (needs
+        /// `issue.create`, a writable repo and an open issue; a task is done
+        /// when a PR of it merged or its last report is `done`). Over `[tasks]
+        /// on_archive_issue`; applies to each task with --recursive
+        #[arg(long, conflicts_with = "close_issue")]
+        comment_issue: bool,
+        /// As --comment-issue, and close the issue as completed
+        #[arg(long)]
+        close_issue: bool,
     },
 
     /// Bring an archived task's worktrees back (a review's name works too)
