@@ -2036,6 +2036,77 @@ into tasks.
 | `plete cd` | `plete exec` (subshell) or `plete cd` via init-shell |
 | `plete cd --print` | `plete path` |
 
+## What's new in v0.19
+
+A task can now be linked to a GitHub issue, made from one, and kept in step
+with it: the issue tree and the task tree follow each other, and archiving a
+done task can say so on its issue.
+
+### Issue-linked tasks
+
+- **`plete task new <name> --issue`** links a task to a GitHub issue.
+  `--issue 12`, `o/r#12` or the issue's URL links one that exists and writes
+  nothing to GitHub; a bare `--issue` (after the name) **makes** the issue in
+  the first `--repo`, assigned to you, with the `--prompt` as its body. The
+  issue goes into the brief as untrusted data, the branch defaults to
+  `<number>-<name>`, and the agent is told to put `Closes o/r#12` in its PR.
+  plete never makes or applies labels.
+- **Sub-issues and sub-tasks follow each other.** A task made with `--parent P`
+  where P has an issue gets a sub-issue of it (`--no-issue` opts out); linking
+  an issue that has a parent makes the new task report to the live task that
+  holds the parent. When something stops this (no `--repo`, a read-only
+  repository, a different owner, GitHub's limits) the task is made anyway and
+  one `plete: note:` line says why.
+- **`issue.create` capability.** Needed to make an issue. The assistant holds
+  it without it being listed; `[assistant] deny = ["issue.create"]` takes it
+  away. It is never in a default grant: give a task it with
+  `--allow issue.create` or `plete task grant`.
+- **State sync.** A closed issue shows in `task ls` (`#12✓`), `task show` and
+  the TUI; it never archives or stops the task. It is refreshed from what
+  plete already sees (an issue `state_change` notification, a task's PR
+  merging or closing in `plete watch`, and a 10-minute-throttled read in
+  `task show`); there is no new polling.
+- **Archive.** `plete task archive <task> [--comment-issue | --close-issue]`,
+  or `[tasks] on_archive_issue = "none" | "comment" | "close"`, says the task
+  is done on its issue, or also closes it. It acts only on a done task, when
+  you hold `issue.create`, the repository is writable and the issue is open;
+  a GitHub failure is a warning and never blocks the archive.
+- **TUI.** A task's row shows its issue number (dim once closed), the line
+  under it the issue, and `B` opens it in the browser.
+
+### Config keys and deprecations
+
+| Key | Change |
+|---|---|
+| `[tasks] on_archive_issue` | new: `"none"` (default), `"comment"`, `"close"` |
+| `[assistant] deny` | new, default `[]`; `["issue.create"]` takes away what is on by default |
+| `issue.create` capability | new |
+| `task new --issue`, `--no-issue`; `task archive --comment-issue`, `--close-issue` | new flags |
+| TUI `B` | new: open the task's issue |
+
+No key is deprecated in v0.19. The v0.17 deprecations (`plete manager …`,
+`[managers]`, `[permissions.manager]`, `[models] manager`, `manager.*`
+capabilities) are still read and still print their deprecation line.
+
+**Upgrading to v0.19.0:** the index moves from **schema v19 to v20** the first
+time any v0.19 command opens it: **v20** adds the `task_issues` table, one
+issue per task. Before anything changes the index is copied to
+`$PLETE_HOME/backups/index-v19-<unix time>.db`, and the migration is refused
+if the copy cannot be made. **v0.18 and older refuse the index afterwards**,
+so upgrade every plete you run at once, the one `plete watch` runs included.
+(From v0.17 or older the index goes from v16 to v20 in the same step, with
+the same kind of backup.)
+
+After upgrading:
+
+1. **`brew upgrade plete`** (`sudo apt upgrade plete` on Debian and Ubuntu).
+2. **Restart agents** with `plete task restart <slug>`, the assistant
+   included, so they get the new skills and settings.
+3. **Issue-linked tasks:** nothing changes until you ask. Make or link one
+   with `plete task new <name> --repo R --issue` (or `--issue 12` for an
+   existing issue). To have archiving tell the issue, set
+   `[tasks] on_archive_issue = "comment"` or `"close"`.
+
 ## What's new in v0.18
 
 Budgets get modes, including one where a classifier decides what to do at a
