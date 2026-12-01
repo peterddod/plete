@@ -30,6 +30,7 @@ pub fn ls(app: &App, project: Option<&str>, json: bool) -> Result<()> {
                     "source": p.source.label(),
                     "path": p.source.path(),
                     "description": p.settings.description,
+                    "color": p.settings.color,
                     "shadows_builtin": shadows(p),
                 })
             })
@@ -44,23 +45,40 @@ pub fn ls(app: &App, project: Option<&str>, json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&rows)?);
         return Ok(());
     }
-    println!("{:<20} {:<16} DESCRIPTION", "PROFILE", "FROM");
+    println!(
+        "{:<20} {:<16} {:<9} DESCRIPTION",
+        "PROFILE", "FROM", "COLOR"
+    );
     for p in &profiles {
         let from = match shadows(p) {
             true => format!("{} (over built-in)", p.source.label()),
             false => p.source.label(),
         };
         println!(
-            "{:<20} {:<16} {}",
+            "{:<20} {:<16} {:<9} {}",
             p.name,
             from,
+            color_label(p),
             p.settings.description.as_deref().unwrap_or("-")
         );
     }
     for b in &broken {
-        println!("{:<20} {:<16} (broken: {:#})", b.name, "-", b.error);
+        println!(
+            "{:<20} {:<16} {:<9} (broken: {:#})",
+            b.name, "-", "-", b.error
+        );
     }
     Ok(())
+}
+
+/// The colour a profile's tag has: what its file sets, else what plete
+/// gives it (`(auto)` for one picked from its name).
+fn color_label(p: &Profile) -> String {
+    match (&p.settings.color, p.name.as_str()) {
+        (Some(color), _) => color.clone(),
+        (None, "planner" | "default") => "(built-in)".into(),
+        (None, _) => "(auto)".into(),
+    }
 }
 
 /// Whether `p` is a file of the user's or a project's over a built-in.
@@ -82,6 +100,9 @@ pub fn show(app: &App, name: &str, project: Option<&str>) -> Result<()> {
             "plete: profile {name}: built-in; `plete agents new {name} --from {name}` \
              makes a copy of your own to edit"
         ),
+    }
+    if profile.settings.color.is_none() {
+        eprintln!("plete: tag colour: {}", color_label(&profile));
     }
     // Any agent may ask, so what may be secret is not printed.
     let settings = toml::to_string(&profiles::redacted(&profile.settings))?;

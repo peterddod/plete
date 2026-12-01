@@ -801,12 +801,22 @@ plete agents show planner            # its file
 plete agents edit docs               # in your editor
 ```
 
+Each task's tag in the TUI, in place of a bare "task", is the profile it was
+started as (`default` when none was recorded), cut to fit and in that
+profile's colour. `color` sets it: a terminal colour's name (`red`,
+`lightblue`), a 256-colour index, or `#rrggbb`; a bad one makes the profile
+broken, like any bad key. Unset, `planner` and `default` have fixed colours
+and any other profile gets one picked from its name, always the same, from
+hues no status uses. `plete agents` and `plete agents show` show it, and
+`plete task ls` has a PROFILE column.
+
 A profile is `<name>.md`, or `<name>/AGENT.md` with a `skills/` folder
 beside it: settings in TOML between `+++` lines, then the instructions.
 
 ```markdown
 +++
 description = "Writes and checks the docs"
+color = "#d78700"                 # its tag in the TUI: a name, 0-255 or #rrggbb
 model = "sonnet"                  # over [models]
 allow = ["worktree.add"]          # its grant unless --allow names one; cut to its parent's
 budget = "2h,40turns"             # unless --budget names one

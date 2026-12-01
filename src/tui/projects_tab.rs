@@ -211,6 +211,8 @@ mod tests {
             size: None,
             report: None,
             issue: None,
+            agent: "default".into(),
+            agent_color: ratatui::style::Color::Indexed(109),
             unanchored: false,
         }
     }

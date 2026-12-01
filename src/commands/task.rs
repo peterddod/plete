@@ -1369,8 +1369,8 @@ pub fn ls(app: &App, archived: bool) -> Result<()> {
     let tmux_ok = tmux::available();
     let names_for = names_for(app, &caller)?;
     println!(
-        "{:<28} {:<28} {:<10} {:<24} {:<7} NAME",
-        "TASK", "WORKTREES", "ACTIVE", "STATUS", "ISSUE"
+        "{:<28} {:<28} {:<10} {:<24} {:<7} {:<16} NAME",
+        "TASK", "WORKTREES", "ACTIVE", "STATUS", "ISSUE", "PROFILE"
     );
     let mut unanchored: Vec<String> = Vec::new();
     for (at, task) in list {
@@ -1400,12 +1400,13 @@ pub fn ls(app: &App, archived: bool) -> Result<()> {
         }
         let name = name.unwrap_or("-");
         println!(
-            "{:<28} {:<28} {:<10} {:<24} {:<7} {name}{kind}",
+            "{:<28} {:<28} {:<10} {:<24} {:<7} {:<16} {name}{kind}",
             task.slug,
             tasks::worktree_summary(&rows),
             agent::age_label(at),
             status,
             issue_cell(app.db.task_issue(&task.id)?.as_ref()),
+            app.db.task_agent(&task.id)?.as_deref().unwrap_or("default"),
         );
     }
     let assistant_windows = match (&caller, tmux_ok, app.db.get_assistant_task()?) {

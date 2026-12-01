@@ -1126,14 +1126,16 @@ fn project_text(row: &TaskRow, width: usize) -> String {
 }
 
 /// The tag column.
-pub const TAG: usize = 9;
+pub const TAG: usize = 11;
 
-/// A task's tag, centred in the tag column, and its colour: 256-colour
-/// periwinkle, a hue nothing else in a row uses (the 16 named colours are all
-/// taken by names, statuses and columns). Foreground only: the cursor's
-/// highlight replaces backgrounds.
-pub fn tag() -> (String, Color) {
-    let (word, color) = ("task", Color::Indexed(147));
+/// A task's tag, centred in the tag column, and its colour: the profile it
+/// was started as, cut with "…" to the column, in that profile's colour (a
+/// 256-colour hue none of a row's statuses, names or columns use, unless
+/// the profile picks its own). Foreground only: the cursor's highlight
+/// replaces backgrounds.
+pub fn tag(row: &TaskRow) -> (String, Color) {
+    let word = truncate(&row.agent, TAG);
+    let color = row.agent_color;
     let left = (TAG - word.width()) / 2;
     let right = TAG - word.width() - left;
     (
@@ -1284,7 +1286,7 @@ fn row_lines(
     rolled: Option<(Urgency, u32)>,
     columns: &Columns,
 ) -> Vec<Line<'static>> {
-    let (tag, tag_color) = tag();
+    let (tag, tag_color) = tag(row);
     let (status, color) = row_status(row, rolled);
     // Its issue's number sits at the end of the name's cell, dim once the
     // issue is closed: the name gives up the room, the columns stay put.
@@ -2761,6 +2763,8 @@ mod tests {
             size: Some(3 * 1024 * 1024),
             report: None,
             issue: None,
+            agent: "default".into(),
+            agent_color: ratatui::style::Color::Indexed(109),
             unanchored: false,
         }
     }
@@ -2848,7 +2852,7 @@ mod tests {
         let (first, second) = (&screen[at], &screen[at + 1]);
         // The first line: tag, name, then status, project, worktrees, size and age.
         for (before, after) in [
-            ("task", "fix-login"),
+            ("default", "fix-login"),
             ("fix-login", "● running"),
             ("● running", "webstack"),
             ("webstack", "1 wt: api"),
@@ -2920,11 +2924,16 @@ mod tests {
 
     #[test]
     fn tags_are_centred_in_their_column_and_the_names_line_up() {
-        assert_eq!(tag().0, "  task   ");
-        assert_eq!(tag().0.width(), TAG);
-        // A colour nothing else in a row uses.
-        let color = tag().1;
-        assert!(matches!(color, Color::Indexed(_)), "{color:?}");
+        let mut r = row("x", None);
+        r.agent = "builder".into();
+        assert_eq!(tag(&r).0, "  builder  ");
+        assert_eq!(tag(&r).0.width(), TAG);
+        // A long profile name is cut to the column.
+        r.agent = "elephant-goldfish".into();
+        assert_eq!(tag(&r).0, "elephant-g…");
+        assert_eq!(tag(&r).0.width(), TAG);
+        r.agent_color = Color::Indexed(33);
+        assert_eq!(tag(&r).1, Color::Indexed(33));
         let mut api = row("api", Some(Activity::Idle { since: 0 }));
         api.task.parent_id = Some("assistant-id".into());
         let mut ui = TasksUi::new(vec![api, row("fix-login", None)]);
@@ -2932,7 +2941,7 @@ mod tests {
         let line = |what: &str| screen.iter().find(|l| l.contains(what)).unwrap().clone();
         let (api, fix) = (line(" api "), line("fix-login"));
         assert_eq!(column(&api, "api"), column(&fix, "fix-login"));
-        assert_eq!(column(&api, "task"), column(&fix, "task"));
+        assert_eq!(column(&api, "default"), column(&fix, "default"));
         // No parent column.
         let all = screen.join("\n");
         assert!(!all.contains('↳'), "{all}");
@@ -3269,7 +3278,7 @@ mod tests {
                     if (w, ui.panel.is_none()) == (160, true) {
                         let at = screen
                             .iter()
-                            .position(|l| l.contains("task    c "))
+                            .position(|l| l.contains("default   c "))
                             .unwrap();
                         assert!(
                             screen[at + 1].contains("blocked: [2J"),
@@ -3549,7 +3558,7 @@ mod tests {
             let c = Columns::for_width(width);
             assert!(c.name >= 6, "{width}: {c:?}");
             let used = TAG + c.status + c.project + c.worktrees + c.size + c.age + c.name;
-            assert!(used <= width + 6, "{width}: {c:?}");
+            assert!(used <= width + 8, "{width}: {c:?}");
         }
         assert_eq!(Columns::for_width(60).worktrees, 0);
         assert!(Columns::for_width(100).worktrees > 0);

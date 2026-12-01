@@ -89,6 +89,7 @@ use crate::manager::{self, run};
 use crate::messages;
 use crate::permissions::{self, Caller, Verb};
 use crate::pr_history;
+use crate::profiles;
 use crate::projects;
 use crate::reports;
 use crate::runtime::{self, Admission};
@@ -168,6 +169,10 @@ pub struct TaskRow {
     /// The GitHub issue it is linked to, as last read (no call is made to
     /// draw it).
     pub issue: Option<crate::db::issues::IssueRow>,
+    /// The profile it was started as and that profile's tag colour, for
+    /// its tag; `default` when none was recorded.
+    pub agent: String,
+    pub agent_color: ratatui::style::Color,
 }
 
 impl TaskRow {
@@ -5942,7 +5947,18 @@ fn load_rows(app: &App) -> Result<Loaded> {
 }
 
 fn task_row(app: &App, task: TaskRecord) -> Result<TaskRow> {
+    let agent = app
+        .db
+        .task_agent(&task.id)?
+        .unwrap_or_else(|| "default".into());
+    // A profile gone or broken since still gets its name's colour.
+    let own = profiles::find(app, &agent, task.project.as_deref())
+        .ok()
+        .and_then(|p| p.settings.color);
+    let agent_color = profiles::tag_color(&agent, own.as_deref());
     Ok(TaskRow {
+        agent,
+        agent_color,
         dir: tasks::task_dir(app, &task),
         worktrees: app.db.list_task_worktrees(&task.id)?,
         activity: None,
@@ -6287,6 +6303,8 @@ mod tests {
             size: None,
             report: None,
             issue: None,
+            agent: "default".into(),
+            agent_color: ratatui::style::Color::Indexed(109),
             unanchored: false,
         }
     }
