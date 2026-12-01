@@ -2046,6 +2046,56 @@ into tasks.
 | `plete cd` | `plete exec` (subshell) or `plete cd` via init-shell |
 | `plete cd --print` | `plete path` |
 
+## What's new in v0.20
+
+Each task's tag in the TUI now shows the agent profile it was started as, in
+that profile's own colour.
+
+### Profile tags
+
+- **The tag is the profile.** In place of a bare "task", a task's tag is the
+  profile it was started as (`default` when none was recorded), cut to fit.
+  A task row holds no other change.
+- **`color` in a profile's frontmatter** sets the tag's colour: a terminal
+  colour's name (`red`, `lightblue`), a 256-colour index (`0`-`255`) or
+  `#rrggbb`. A bad value makes the profile broken, like any bad key. Unset,
+  `planner` and `default` have fixed colours and any other profile gets one
+  picked from its name, always the same, from hues no status uses.
+- **`plete agents` and `plete agents show`** show the colour (a COLOR column;
+  `(auto)` for one picked from the name), and `plete agents ls --json` has a
+  `color` field. `plete task ls` has a PROFILE column.
+
+### Config keys and deprecations
+
+| Key | Change |
+|---|---|
+| profile frontmatter `color` | new: `"red"`, `"147"` or `"#d78700"`; unset picks one |
+
+No key is deprecated in v0.20. The v0.17 deprecations (`plete manager ...`,
+`[managers]`, `[permissions.manager]`, `[models] manager`, `manager.*`
+capabilities) are still read and still print their deprecation line.
+
+Also in v0.20: the apt package build no longer fails for want of `apt-utils`
+(#170); this affects the release pipeline only. No dependency updates were
+merged since v0.19.
+
+**Upgrading to v0.20.0:** there is **no index schema change**. The index
+stays at **schema v20**, so v0.19 and v0.20 read the same index and no new
+backup is made. From v0.18 or older the first v0.20 command migrates the
+index to v20 as v0.19 did (from v19, or from v16 for v0.17 and older), with
+the same automatic copy to `$PLETE_HOME/backups/index-v<old>-<unix time>.db`
+first; **builds older than v0.19 refuse the index afterwards**, so upgrade
+every plete you run at once, the one `plete watch` runs included.
+
+After upgrading:
+
+1. **`brew upgrade plete`** (`sudo apt upgrade plete` on Debian and Ubuntu).
+2. **Restart agents** with `plete task restart <slug>`, the assistant
+   included, so they get the new skills and settings.
+3. **Set a profile colour** by adding `color = "..."` to the profile's
+   frontmatter, for example `color = "#d78700"`, `color = "lightblue"` or
+   `color = "147"`. Nothing changes until you do.
+
 ## What's new in v0.19
 
 A task can now be linked to a GitHub issue, made from one, and kept in step
