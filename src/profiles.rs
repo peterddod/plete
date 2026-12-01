@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+use ratatui::style::Color;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{PrMode, RoleRules};
@@ -85,6 +86,11 @@ pub struct Settings {
     /// One line for `plete agents ls`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// The colour of its tag in the TUI: a terminal colour's name (`red`,
+    /// `lightblue`), a 256-colour index (`0`-`255`) or `#rrggbb`. Unset, a
+    /// built-in has its own and any other gets one from its name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
     /// The model its agent runs, over `[models]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -225,6 +231,9 @@ fn check(s: &Settings) -> Result<()> {
     if let Some(mode) = &s.budget_mode {
         budget::Mode::parse(mode).map_err(|e| anyhow::anyhow!("budget_mode: {e}"))?;
     }
+    if let Some(color) = &s.color {
+        parse_color(color).map_err(|e| anyhow::anyhow!("color: {e}"))?;
+    }
     if s.max_children == Some(0) {
         bail!("max_children = 0 allows nothing; give at least 1");
     }
@@ -253,6 +262,41 @@ fn check(s: &Settings) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A profile's `color`: a named terminal colour, a 256-colour index or
+/// `#rrggbb`.
+pub fn parse_color(text: &str) -> Result<Color> {
+    match text.trim().parse::<Color>() {
+        Ok(Color::Reset) | Err(_) => bail!(
+            "{text:?} is no colour: use a name such as `red` or `lightblue`, \
+             an index from 0 to 255, or `#rrggbb`"
+        ),
+        Ok(color) => Ok(color),
+    }
+}
+
+/// Hues for profiles with no colour of their own: 256-colour indices
+/// apart from each other and from every colour a task's row already uses
+/// (the 16 named ones, and the dim grey), so a tag never reads as a status.
+const PALETTE: [u8; 12] = [33, 37, 71, 80, 98, 134, 141, 166, 172, 175, 179, 204];
+
+/// The colour of a profile's tag: its own `color`, else a built-in's, else
+/// one picked from its name, always the same for a name.
+pub fn tag_color(name: &str, own: Option<&str>) -> Color {
+    if let Some(color) = own.and_then(|c| parse_color(c).ok()) {
+        return color;
+    }
+    match name {
+        "planner" => return Color::Indexed(214),
+        "default" => return Color::Indexed(109),
+        _ => {}
+    }
+    // FNV-1a: fixed, unlike the std hasher, so a colour never changes.
+    let hash = name.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ b as u64).wrapping_mul(0x100000001b3)
+    });
+    Color::Indexed(PALETTE[(hash % PALETTE.len() as u64) as usize])
 }
 
 /// The folder user profiles are kept in, in each home.
@@ -445,8 +489,9 @@ pub fn starter(name: &str, from: Option<&Profile>) -> Result<String> {
         };
     }
     Ok(format!(
-        r#"+++
+        r##"+++
 description = "What a task started as {name} is for"
+# color = "#d78700"                # its tag in the TUI: a name, 0-255 or #rrggbb
 # model = "sonnet"                 # the model its agent runs, over [models]
 # allow = ["task.create", "worktree.add"]   # its grant unless --allow names one
 # budget = "2h,40turns"            # what it may spend unless --budget names it
@@ -461,7 +506,7 @@ description = "What a task started as {name} is for"
 +++
 Instructions for an agent started as {name}: they follow its brief each
 time a session starts.
-"#
+"##
     ))
 }
 
@@ -634,6 +679,38 @@ pub fn brief_section(profile: &Profile) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_color_reads_as_a_name_an_index_or_hex_and_a_bad_one_is_refused() {
+        for (text, want) in [
+            ("red", Color::Red),
+            ("147", Color::Indexed(147)),
+            ("#d78700", Color::Rgb(0xd7, 0x87, 0)),
+        ] {
+            let (s, _) = parse(&format!("+++\ncolor = \"{text}\"\n+++\n")).unwrap();
+            assert_eq!(parse_color(s.color.as_deref().unwrap()).unwrap(), want);
+        }
+        for bad in ["", "300", "#12345", "nope", "reset"] {
+            let err = parse(&format!("+++\ncolor = \"{bad}\"\n+++\n")).unwrap_err();
+            assert!(format!("{err:#}").contains("color"), "{bad}: {err:#}");
+        }
+    }
+
+    #[test]
+    fn a_tag_colour_is_its_own_then_a_built_ins_then_stable_from_the_name() {
+        assert_eq!(tag_color("x", Some("blue")), Color::Blue);
+        assert_eq!(tag_color("planner", None), Color::Indexed(214));
+        assert_eq!(tag_color("default", None), Color::Indexed(109));
+        // A bad colour in a file falls back rather than failing a draw.
+        assert_eq!(tag_color("piece", Some("zzz")), tag_color("piece", None));
+        for name in ["builder", "piece", "elephant-goldfish", "docs"] {
+            let Color::Indexed(i) = tag_color(name, None) else {
+                panic!("{name}")
+            };
+            assert!(PALETTE.contains(&i));
+            assert_eq!(tag_color(name, None), tag_color(name, None));
+        }
+    }
 
     #[test]
     fn a_warmup_section_reads_and_a_bad_one_is_refused() {
