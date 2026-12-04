@@ -1730,10 +1730,11 @@ pub fn run_once(app: &App, due: bool) -> Result<()> {
     }
     // Standing agents: idle tasks whose wake interval has passed are woken,
     // and sessions that have run their profile's rotate are renewed.
-    if let Err(e) = crate::wake::sweep_timers(app, now_secs()) {
+    let woken = crate::wake::sweep_timers(app, now_secs()).unwrap_or_else(|e| {
         eprintln!("plete: warning: could not wake tasks: {e:#}");
-    }
-    if let Err(e) = crate::wake::sweep_rotations(app, now_secs()) {
+        Vec::new()
+    });
+    if let Err(e) = crate::wake::sweep_rotations(app, now_secs(), &woken) {
         eprintln!("plete: warning: could not rotate sessions: {e:#}");
     }
     // Lines a task's inbox could not take are told of once. The assistant is

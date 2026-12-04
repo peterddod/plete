@@ -369,6 +369,41 @@ fn sweep_timers_with(app: &App, now: i64, agent_of: AgentOf) -> Result<Vec<Strin
     Ok(woken)
 }
 
+/// Why a task that may be due a rotation is left this poll.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RotationBlock {
+    /// The start of a rotation has not reached its start hook.
+    pub starting: bool,
+    /// When the session's status was written, and when its agent was
+    /// launched: a status from before the launch is the old agent's.
+    pub status_at: Option<i64>,
+    pub launched_at: Option<i64>,
+    /// It was woken this poll, or a wake is waiting for it.
+    pub woken: bool,
+}
+
+impl RotationBlock {
+    pub fn any(&self) -> bool {
+        self.starting
+            || self.woken
+            || matches!((self.status_at, self.launched_at), (Some(at), Some(l)) if at < l)
+    }
+}
+
+/// True the first time it is asked of `slug` in this process: a warning
+/// said every poll is said once.
+fn told_unsupported(slug: &str) -> bool {
+    static TOLD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    match told.iter().any(|s| s == slug) {
+        true => false,
+        false => {
+            told.push(slug.to_string());
+            true
+        }
+    }
+}
+
 /// Whether a session that has ended `turns` turns and was made at `created`
 /// has run `rotate`'s limit by `now`: the turns, or the hours, whichever is
 /// reached first.
@@ -385,7 +420,7 @@ pub fn rotation_due(rotate: &crate::profiles::Rotate, turns: i64, created: i64, 
 /// no turn is cut. The profile is read at each poll, so an edit applies to a
 /// live task; a task whose profile is gone or has no `rotate` is left alone.
 /// The slugs rotated.
-pub fn sweep_rotations(app: &App, now: i64) -> Result<Vec<String>> {
+pub fn sweep_rotations(app: &App, now: i64, woken: &[String]) -> Result<Vec<String>> {
     let mut rotated = Vec::new();
     for live in live_sessions(app)? {
         let task = &live.task;
@@ -409,7 +444,19 @@ pub fn sweep_rotations(app: &App, now: i64) -> Result<Vec<String>> {
         let Some((turns, created)) = app.db.session_age(&live.session)? else {
             continue;
         };
-        if !rotation_due(&rotate, turns, created, now) || !is_ready(app, &live, now) {
+        let dir = tasks::task_dir(app, task);
+        let blocked = RotationBlock {
+            // A rotation's start is not through its start hook yet.
+            starting: tasks::rotated(&dir, now),
+            status_at: status::read_status(&dir, &live.session).map(|s| s.at),
+            launched_at: status::launched_at(&dir),
+            // Woken this poll, or a wake still waiting: leave it to that.
+            woken: woken.contains(&task.slug) || wake_pending(&dir),
+        };
+        if blocked.any()
+            || !rotation_due(&rotate, turns, created, now)
+            || !is_ready(app, &live, now)
+        {
             continue;
         }
         // The fresh session is told by the start hook's context, which only
@@ -417,10 +464,12 @@ pub fn sweep_rotations(app: &App, now: i64) -> Result<Vec<String>> {
         if !AgentSpec::from_config(&app.config)
             .is_ok_and(|s| s.harness.session_context_output("").is_some())
         {
-            eprintln!(
-                "plete: warning: task {} is due a rotation, which this harness does not support",
-                task.slug
-            );
+            if told_unsupported(&task.slug) {
+                eprintln!(
+                    "plete: warning: task {} is due a rotation, which this harness does not support",
+                    task.slug
+                );
+            }
             continue;
         }
         match end_and_start_fresh(app, task, Admission::Bypass) {
@@ -878,6 +927,39 @@ mod tests {
         std::fs::write(messages::inbox_path(&dir), "").unwrap();
         assert!(!wake_pending(&dir));
         assert_eq!(sweep(300_000), ["watcher"]);
+    }
+
+    #[test]
+    fn a_rotation_waits_for_its_start_and_for_a_wake() {
+        let free = RotationBlock::default();
+        assert!(!free.any());
+        assert!(RotationBlock {
+            starting: true,
+            ..free
+        }
+        .any());
+        assert!(RotationBlock {
+            woken: true,
+            ..free
+        }
+        .any());
+        // A status older than the launch is the old agent's.
+        let at = |status, launch| RotationBlock {
+            status_at: status,
+            launched_at: launch,
+            ..free
+        };
+        assert!(at(Some(99), Some(100)).any());
+        assert!(!at(Some(100), Some(100)).any());
+        assert!(!at(Some(99), None).any());
+        assert!(!at(None, Some(100)).any());
+    }
+
+    #[test]
+    fn the_unsupported_warning_is_told_once_per_task() {
+        assert!(told_unsupported("unsupported-a"));
+        assert!(!told_unsupported("unsupported-a"));
+        assert!(told_unsupported("unsupported-b"));
     }
 
     #[test]

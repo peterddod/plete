@@ -992,6 +992,10 @@ policy**, not plete's: plete only enforces the `pr.review` capability.
   with no draft and nobody typing, `plete watch` ends it and starts a fresh
   one in the same task, told "You were rotated. Read notes/STATE.md first."
   It is read from the profile at each poll, so an edit applies to a live task.
+  `hours` counts from the session's creation: a session already older than
+  that when you add `rotate` (or upgrade) rotates at the first idle poll. A
+  task woken in the same poll, or with a wake still waiting, is rotated at
+  a later one.
   A harness that cannot take that start-up note is warned of, not rotated.
   There is no context-size trigger.
 - **`notes/STATE.md`** is the convention that carries a task across a
