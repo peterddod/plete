@@ -31,6 +31,7 @@ pub fn ls(app: &App, project: Option<&str>, json: bool) -> Result<()> {
                     "path": p.source.path(),
                     "description": p.settings.description,
                     "color": p.settings.color,
+                    "reads_everything": reads_everything(p),
                     "shadows_builtin": shadows(p),
                 })
             })
@@ -59,7 +60,7 @@ pub fn ls(app: &App, project: Option<&str>, json: bool) -> Result<()> {
             p.name,
             from,
             color_label(p),
-            p.settings.description.as_deref().unwrap_or("-")
+            description_cell(p)
         );
     }
     for b in &broken {
@@ -69,6 +70,25 @@ pub fn ls(app: &App, project: Option<&str>, json: bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Whether the profile's `allow` names `plete.read`, so a task made from it
+/// reads every task, report, PR and project (as far as its parent holds it).
+fn reads_everything(p: &Profile) -> bool {
+    p.settings
+        .allow
+        .as_ref()
+        .is_some_and(|allow| allow.iter().any(|name| name.trim() == "plete.read"))
+}
+
+/// What `plete agents ls` says of a profile: its description, then a
+/// marker when it reads everything.
+fn description_cell(p: &Profile) -> String {
+    let description = p.settings.description.as_deref().unwrap_or("-");
+    match reads_everything(p) {
+        true => format!("{description} [reads everything]"),
+        false => description.to_string(),
+    }
 }
 
 /// The colour a profile's tag has: what its file sets, else what plete
@@ -100,6 +120,11 @@ pub fn show(app: &App, name: &str, project: Option<&str>) -> Result<()> {
             "plete: profile {name}: built-in; `plete agents new {name} --from {name}` \
              makes a copy of your own to edit"
         ),
+    }
+    if reads_everything(&profile) {
+        eprintln!(
+            "plete: reads everything: its allow names plete.read (read-only, across all tasks)"
+        );
     }
     if profile.settings.color.is_none() {
         eprintln!("plete: tag colour: {}", color_label(&profile));
@@ -183,4 +208,34 @@ pub fn edit(app: &App, name: &str, project: Option<&str>) -> Result<()> {
         eprintln!("plete: warning: profile {name} does not read now: {e:#}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile(text: &str) -> Profile {
+        let (settings, body) = profiles::parse(text).unwrap();
+        Profile {
+            name: "watcher".into(),
+            source: Source::Builtin,
+            settings,
+            body,
+        }
+    }
+
+    #[test]
+    fn a_profile_that_allows_plete_read_is_marked_as_reading_everything() {
+        let reader = profile(
+            "+++\ndescription = \"reviews\"\nallow = [\"plete.read\", \"pr.review\"]\n+++\n",
+        );
+        assert!(reads_everything(&reader));
+        assert_eq!(description_cell(&reader), "reviews [reads everything]");
+        let plain = profile("+++\ndescription = \"plans\"\nallow = [\"task.create\"]\n+++\n");
+        assert!(!reads_everything(&plain));
+        assert_eq!(description_cell(&plain), "plans");
+        let none = profile("+++\n+++\n");
+        assert!(!reads_everything(&none));
+        assert_eq!(description_cell(&none), "-");
+    }
 }

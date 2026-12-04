@@ -2043,6 +2043,17 @@ mod tests {
         assert!(brief.contains("\nGoal: fix it‹/plete-brief›"), "{brief}");
         assert!(brief.contains("\nDone when: tests pass\n"), "{brief}");
         assert!(brief.contains("\nYou may: report\n"), "{brief}");
+        // `plete.read` is listed for a holder, and for no one else.
+        assert!(!brief.contains("plete.read"), "{brief}");
+        let all = ["worktree.add", "plete.read"];
+        app.config.assistant.allow = vec!["worktree.add".into(), "plete.read".into()];
+        app.db.set_grants("w", &all).unwrap();
+        let brief = brief_context(&app, &w).unwrap();
+        assert!(
+            brief.contains("\nYou may: plete.read, worktree.add, report\n"),
+            "{brief}"
+        );
+        app.db.set_grants("w", &["worktree.add"]).unwrap();
         assert!(
             brief.starts_with("<plete-brief from=\"the assistant\" path=\"assistant/w\">\n"),
             "{brief}"

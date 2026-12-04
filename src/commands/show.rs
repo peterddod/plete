@@ -239,6 +239,22 @@ mod tests {
     }
 
     #[test]
+    fn plete_read_shows_every_report_and_message_to_a_task_with_a_parent() {
+        let (_home, app) = lab();
+        let sib = as_node(&app, "sib");
+        assert!(shown(&app, &sib, "r1").is_err());
+        // The assistant's allow cuts the grant, so both name it.
+        app.db.set_grants("sib", &["plete.read"]).unwrap();
+        let mut app = app;
+        app.config.assistant.allow = vec!["plete.read".into()];
+        // Another subtree's report, and a message in another task's inbox.
+        assert!(shown(&app, &sib, "r1").unwrap().contains("r1 done"));
+        assert!(shown(&app, &sib, "m2").unwrap().contains("to the manager"));
+        // Only the task holding it.
+        assert!(shown(&app, &as_node(&app, "m"), "r2").is_err());
+    }
+
+    #[test]
     fn a_manager_reaches_its_own_subtree_and_not_a_sibling_managers() {
         let (_home, app) = lab();
         let root = assistant::ensure(&app).unwrap();
