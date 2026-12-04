@@ -172,6 +172,14 @@ pub const CAPABILITIES: &[Capability] = &[
     // Used through `--interrupt` on `plete report` and `plete task send
     // assistant`, which check it themselves; never in a default grant.
     cap("assistant.interrupt", "interrupt the assistant", &[]),
+    // Read-only, beyond the caller's own subtree: `task ls|tree|show|last|path|prs`,
+    // `plete show` and `projects ls` ([`reads_all`]). Used by those commands
+    // themselves, so no shell rule; named, never in a default grant.
+    cap(
+        "plete.read",
+        "read all tasks, reports, PRs, projects and docs",
+        &[],
+    ),
 ];
 
 const fn cap(
@@ -1598,6 +1606,17 @@ fn node(
         );
     }
     let caller = Caller::Node(node.clone());
+    // `plete projects ls` is a read `plete.read` covers, though no rule says
+    // what a task with a parent may run it on.
+    if matches!(
+        command,
+        Some(Commands::Projects {
+            command: None | Some(ProjectCommands::Ls)
+        })
+    ) && reads_all(app, &caller)?
+    {
+        return Ok(None);
+    }
     match node_scope(command) {
         None => bail!(
             "task {slug} may not run that: plete has no rule for what a task with a parent \
@@ -1605,11 +1624,15 @@ fn node(
         ),
         Some(Scope::NoTarget | Scope::Listed) => {}
         Some(Scope::Verb(verb, target)) => {
-            let target = match resolve(app, &caller, &target) {
+            let found = match verb.is_read() {
+                true => resolve_read(app, &caller, &target),
+                false => resolve(app, &caller, &target),
+            };
+            let target = match found {
                 Ok(target) => target,
                 Err(e) => bail!(out_of_reach(slug, verb, &format!("{target} ({e:#})"))),
             };
-            in_scope(app, &caller, verb, &target)?;
+            read_scope(app, &caller, verb, &target)?;
         }
     }
     let (capability, action) = match gate {
@@ -1705,9 +1728,47 @@ pub fn resolve_target(app: &App, target: &Target) -> Result<(Caller, TaskRecord)
 /// The task a command runs `verb` on, found and checked as [`authorize`]
 /// found and checked it: by [`resolve_target`], then [`in_scope`].
 pub fn scoped_target(app: &App, verb: Verb, target: Target) -> Result<TaskRecord> {
-    let (caller, task) = resolve_target(app, &target)?;
-    in_scope(app, &caller, verb, &task)?;
+    let caller = caller(app)?;
+    let task = match verb.is_read() {
+        true => resolve_read(app, &caller, &target)?,
+        false => resolve(app, &caller, &target)?,
+    };
+    read_scope(app, &caller, verb, &task)?;
     Ok(task)
+}
+
+/// Whether `caller` reads beyond its own subtree: a task whose effective
+/// grant holds `plete.read` (so one an ancestor cut does not). Never a
+/// review. Only the read commands ask ([`Verb::is_read`], [`lists`],
+/// `plete show`, `plete projects ls`); every other command keeps [`resolve`]
+/// and [`in_scope`].
+pub fn reads_all(app: &App, caller: &Caller) -> Result<bool> {
+    match caller {
+        Caller::Node(node) => Ok(effective(app, node)?.contains(&"plete.read")),
+        _ => Ok(false),
+    }
+}
+
+/// [`resolve`], for a read ([`Verb::is_read`]): a caller that [`reads_all`]
+/// finds any task, as the user does; anyone else, as [`resolve`].
+pub fn resolve_read(app: &App, caller: &Caller, target: &Target) -> Result<TaskRecord> {
+    match target {
+        // Itself, and a parent for a new task: no search to widen.
+        Target::Current(None) | Target::Parent(_) => resolve(app, caller, target),
+        Target::Key { .. } | Target::Current(Some(_)) if reads_all(app, caller)? => {
+            resolve(app, &Caller::User, target)
+        }
+        _ => resolve(app, caller, target),
+    }
+}
+
+/// [`in_scope`], for a read verb: a caller that [`reads_all`] is held only
+/// to what holds for anyone (a `task show` of a task with a parent).
+pub fn read_scope(app: &App, caller: &Caller, verb: Verb, target: &TaskRecord) -> Result<()> {
+    match verb.is_read() && reads_all(app, caller)? {
+        true => in_scope(app, &Caller::User, verb, target),
+        false => in_scope(app, caller, verb, target),
+    }
 }
 
 /// A command that names a task, by what a task with a parent may name.
@@ -1777,6 +1838,15 @@ impl Verb {
             Verb::ManagerResume => "task resume",
             Verb::ManagerStop => "task stop",
         }
+    }
+
+    /// Whether the verb only reads, and so may reach every task for a
+    /// caller that [`reads_all`]. A new verb is not one until it is here.
+    pub fn is_read(self) -> bool {
+        matches!(
+            self,
+            Verb::TaskLast | Verb::TaskPath | Verb::TaskPrs | Verb::ManagerShow
+        )
     }
 
     pub fn reach(self) -> Reach {
@@ -2025,9 +2095,9 @@ fn out_of_reach(slug: &str, verb: Verb, what: &str) -> String {
 pub fn lists(app: &App, caller: &Caller, task: &TaskRecord) -> Result<bool> {
     match caller {
         Caller::Review(_) => Ok(false),
-        Caller::Node(node) => {
-            Ok(task.id == node.id || app.db.is_strict_descendant(&task.id, &node.id)?)
-        }
+        Caller::Node(node) => Ok(task.id == node.id
+            || app.db.is_strict_descendant(&task.id, &node.id)?
+            || reads_all(app, caller)?),
         Caller::User | Caller::Root => Ok(true),
     }
 }
@@ -2884,12 +2954,12 @@ mod tests {
         let (dir, mut app, _w) = tree();
         app.config.assistant.allow = every().iter().map(|c| c.to_string()).collect();
         let root = crate::assistant::ensure(&app).unwrap();
-        let m = add(&app, "m", TaskKind::Work, Some(&root), &every());
-        add(&app, "wk", TaskKind::Work, Some(&m), &every());
-        let m2 = add(&app, "m2", TaskKind::Work, Some(&m), &every());
-        add(&app, "fix-a", TaskKind::Work, Some(&m2), &every());
-        let s = add(&app, "s", TaskKind::Work, Some(&root), &every());
-        add(&app, "fix-b", TaskKind::Work, Some(&s), &every());
+        let m = add(&app, "m", TaskKind::Work, Some(&root), &defaults());
+        add(&app, "wk", TaskKind::Work, Some(&m), &defaults());
+        let m2 = add(&app, "m2", TaskKind::Work, Some(&m), &defaults());
+        add(&app, "fix-a", TaskKind::Work, Some(&m2), &defaults());
+        let s = add(&app, "s", TaskKind::Work, Some(&root), &defaults());
+        add(&app, "fix-b", TaskKind::Work, Some(&s), &defaults());
         (dir, app)
     }
 
@@ -2958,6 +3028,126 @@ mod tests {
         assert!(e.contains("plete report"), "{e}");
         // One task, the assistant may stop.
         run_as(&app, &Caller::Root, &["manager", "stop", "m"], false).unwrap();
+    }
+
+    #[test]
+    fn plete_read_is_named_only_and_bounded_by_its_parent() {
+        assert!(capability("plete.read").is_some());
+        assert!(config::NAMED_ONLY.contains(&"plete.read"));
+        assert!(!config::HELD_FLOOR.contains(&"plete.read"));
+        assert!(!defaults().contains(&"plete.read"));
+        let (_dir, app) = forest();
+        let policy = app.config.manager_policy().unwrap();
+        assert!(!default_grant(false, &policy).contains(&"plete.read"));
+        assert!(!default_grant(true, &policy).contains(&"plete.read"));
+        let row = |slug: &str| app.db.get_task(&format!("{slug}-id")).unwrap().unwrap();
+        let ask = vec!["plete.read".to_string()];
+        // `m` does not hold it: it may not grant it, nor may anyone grant
+        // it under `m`.
+        assert!(check_grant(&app, &Caller::Root, &row("m"), false, Some(&ask), &policy).is_err());
+        let mut with = defaults();
+        with.push("plete.read");
+        app.db.set_grants("m-id", &with).unwrap();
+        check_grant(&app, &Caller::Root, &row("m"), false, Some(&ask), &policy).unwrap();
+        // A grandchild holds it only while every ancestor does.
+        app.db.set_grants("fix-a-id", &with).unwrap();
+        assert!(!effective(&app, &row("fix-a"))
+            .unwrap()
+            .contains(&"plete.read"));
+        app.db.set_grants("m2-id", &with).unwrap();
+        assert!(effective(&app, &row("fix-a"))
+            .unwrap()
+            .contains(&"plete.read"));
+        app.db.set_grants("m-id", &defaults()).unwrap();
+        assert!(!effective(&app, &row("fix-a"))
+            .unwrap()
+            .contains(&"plete.read"));
+        assert!(!reads_all(&app, &Caller::Node(row("fix-a"))).unwrap());
+    }
+
+    /// With `plete.read` a task reads any task's list, show, last, path and
+    /// PRs, and `projects ls`; every write is still within its subtree.
+    #[test]
+    fn plete_read_reads_across_subtrees_and_writes_stay_in_the_subtree() {
+        let (_dir, app) = forest();
+        let row = |slug: &str| app.db.get_task(&format!("{slug}-id")).unwrap().unwrap();
+        let m_without = Caller::Node(row("m"));
+        let reads = |app: &App, caller: &Caller, args: &[&str]| run_as(app, caller, args, false);
+        let read_lines: [&[&str]; 7] = [
+            &["task", "ls"],
+            &["task", "tree"],
+            &["task", "show", "fix-b"],
+            &["task", "last", "fix-b"],
+            &["task", "path", "fix-b"],
+            &["task", "prs", "fix-b"],
+            &["projects", "ls"],
+        ];
+        // Without it: tasks outside the subtree, and `projects ls`, are refused.
+        for args in &read_lines[2..] {
+            assert!(reads(&app, &m_without, args).is_err(), "{args:?}");
+        }
+        assert!(resolve_read(
+            &app,
+            &m_without,
+            &Target::Key {
+                key: "fix-b".into(),
+                exact: false
+            }
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("among task m and the tasks below it"));
+
+        let mut with = defaults();
+        with.push("plete.read");
+        app.db.set_grants("m-id", &with).unwrap();
+        let m = Caller::Node(row("m"));
+        for args in read_lines {
+            reads(&app, &m, args).unwrap_or_else(|e| panic!("{args:?}: {e:#}"));
+        }
+        // By slug and by the start of one, in another subtree.
+        for key in ["fix-b", "fix", "s"] {
+            let target = Target::Key {
+                key: key.into(),
+                exact: false,
+            };
+            let found = resolve_read(&app, &m, &target);
+            match key {
+                // `fix` starts `fix-a` and `fix-b`: ambiguous, as for the user.
+                "fix" => assert!(found.is_err() || found.unwrap().slug.starts_with("fix")),
+                _ => assert_eq!(found.unwrap().slug, key),
+            }
+        }
+        assert!(lists(&app, &m, &row("fix-b")).unwrap());
+        assert!(!lists(&app, &Caller::Node(row("s")), &row("fix-a")).unwrap());
+        // Only a task reads beyond its subtree: not the assistant, not a review.
+        assert!(!reads_all(&app, &Caller::Root).unwrap());
+
+        // Every write on a task outside the subtree is still refused, and
+        // each read verb alone widened.
+        for (verb, args) in verbs("fix-b") {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let result = run_as(&app, &m, &args, false);
+            match verb.is_read() {
+                true => result.unwrap_or_else(|e| panic!("{args:?}: {e:#}")),
+                false => {
+                    let e = result.expect_err(&format!("{args:?}")).to_string();
+                    assert!(e.contains(&format!("plete {}", verb.name())), "{e}");
+                }
+            }
+        }
+        // Its own subtree is as before.
+        run_as(&app, &m, &["task", "send", "wk", "hi"], false).unwrap();
+        // Cut by an ancestor: reads refused again.
+        app.db.set_grants("m-id", &defaults()).unwrap();
+        app.db.set_grants("wk-id", &with).unwrap();
+        assert!(run_as(
+            &app,
+            &Caller::Node(row("wk")),
+            &["task", "show", "fix-b"],
+            false
+        )
+        .is_err());
     }
 
     #[test]
@@ -3208,7 +3398,7 @@ mod tests {
     fn a_node_may_not_change_anything_else_whatever_its_parent_holds() {
         let (_dir, mut app, w) = tree();
         app.config.assistant.allow = every().iter().map(|c| c.to_string()).collect();
-        app.db.set_grants(&w.id, &every()).unwrap();
+        app.db.set_grants(&w.id, &defaults()).unwrap();
         let refused: &[&[&str]] = &[
             &["worktree", "rm", "r", "--task", "w"],
             &["task", "send", "sib", "x"],

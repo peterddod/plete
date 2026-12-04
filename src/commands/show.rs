@@ -40,13 +40,14 @@ fn shown(app: &App, caller: &Caller, reference: &str) -> Result<String> {
 }
 
 /// Whether `caller` reaches `task_id`: the user and the assistant, all of
-/// them; a task with a parent, itself and the tasks below it.
+/// them; a task with a parent, itself and the tasks below it, or all of
+/// them with `plete.read`.
 fn reaches(app: &App, caller: &Caller, task_id: &str) -> Result<bool> {
     match caller {
         Caller::User | Caller::Root => Ok(true),
-        Caller::Node(node) => {
-            Ok(task_id == node.id || app.db.is_strict_descendant(task_id, &node.id)?)
-        }
+        Caller::Node(node) => Ok(task_id == node.id
+            || app.db.is_strict_descendant(task_id, &node.id)?
+            || permissions::reads_all(app, caller)?),
         Caller::Review(_) => Ok(false),
     }
 }

@@ -324,14 +324,16 @@ pub fn issue_text(app: &App, caller: &Caller, task: &TaskRecord) -> Option<Strin
 pub fn ls(app: &App, json: bool) -> Result<()> {
     let caller = permissions::caller(app)?;
     let top = match caller {
-        Caller::Node(node) => node,
+        Caller::Node(node) if !permissions::reads_all(app, &Caller::Node(node.clone()))? => node,
         // A read makes no assistant; with none there is no tree.
-        Caller::User | Caller::Root | Caller::Review(_) => match app.db.get_assistant_task()? {
-            Some(root) => root,
-            None => {
-                return finish_ls(&[], json);
+        Caller::Node(_) | Caller::User | Caller::Root | Caller::Review(_) => {
+            match app.db.get_assistant_task()? {
+                Some(root) => root,
+                None => {
+                    return finish_ls(&[], json);
+                }
             }
-        },
+        }
     };
     let rows = tree(app, &top)?;
     finish_ls(&rows, json)
@@ -515,8 +517,9 @@ pub fn show(app: &App, name: &str, json: bool) -> Result<()> {
         key: name.to_string(),
         exact: false,
     };
-    let (caller, task) = permissions::resolve_target(app, &target)?;
-    permissions::in_scope(app, &caller, Verb::ManagerShow, &task)?;
+    let caller = permissions::caller(app)?;
+    let task = permissions::resolve_read(app, &caller, &target)?;
+    permissions::read_scope(app, &caller, Verb::ManagerShow, &task)?;
     refresh_issue(app, &task);
     let shown = shown(app, &caller, &task)?;
     if json {
