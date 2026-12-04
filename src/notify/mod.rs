@@ -18,6 +18,7 @@ pub mod scope;
 pub mod secrets;
 pub mod sender;
 pub mod slack;
+pub mod style;
 mod web;
 
 use std::fs::{File, OpenOptions};
@@ -28,7 +29,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{self, NotifyConfig, NotifyLevel};
@@ -212,18 +213,23 @@ fn backend(name: &str, config: &NotifyConfig, home: &Path) -> Option<Box<dyn Not
             Some(command) => Some(Box::new(command::Command {
                 name: "desktop",
                 command,
+                emoji: config.emoji().clone(),
             })),
-            None => Some(Box::new(desktop::Desktop)),
+            None => Some(Box::new(desktop::Desktop {
+                emoji: config.emoji().clone(),
+            })),
         },
         "command" => config.command().map(|command| {
             Box::new(command::Command {
                 name: "command",
                 command: command.to_string(),
+                emoji: config.emoji().clone(),
             }) as Box<dyn Notifier>
         }),
         slack::NAME => Some(Box::new(slack::Slack {
             user: config.slack_user().map(str::to_string),
             home: home.to_path_buf(),
+            emoji: config.emoji().clone(),
             // The test binary never calls Slack.
             #[cfg(not(test))]
             http: Box::new(slack::http()),
@@ -233,6 +239,7 @@ fn backend(name: &str, config: &NotifyConfig, home: &Path) -> Option<Box<dyn Not
         ntfy::NAME => Some(Box::new(ntfy::Ntfy {
             topic: config.ntfy_topic().map(str::to_string),
             home: home.to_path_buf(),
+            emoji: config.emoji().clone(),
             // The test binary never calls a server.
             #[cfg(not(test))]
             http: Box::new(ntfy::http(config.ntfy_server())),
@@ -251,6 +258,7 @@ pub const BACKENDS: &[&str] = &["desktop", "command", "slack", "ntfy"];
 /// command` to run. Sending skips either, with a warning, so this is for
 /// checking a config before it is used.
 pub fn check(config: &NotifyConfig) -> Result<()> {
+    style::check(config.emoji()).map_err(|e| anyhow!(e))?;
     for name in config.via() {
         if !BACKENDS.contains(&name.as_str()) {
             bail!(

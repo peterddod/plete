@@ -12,11 +12,13 @@ use anyhow::{bail, Result};
 
 use crate::link;
 
-use super::{
-    one_line, openable_url, run, Event, Invocation, Notifier, Tokens, BODY_MAX, TITLE_MAX,
-};
+use super::style::{self, Emoji};
+use super::{one_line, openable_url, run, Event, Invocation, Notifier, Tokens, TITLE_MAX};
 
-pub struct Desktop;
+pub struct Desktop {
+    /// `[notify.emoji]`.
+    pub emoji: Emoji,
+}
 
 impl Notifier for Desktop {
     fn name(&self) -> &str {
@@ -37,7 +39,7 @@ impl Notifier for Desktop {
             },
             false => event.clone(),
         };
-        let Some(run_it) = invocation(event, os(), on_path) else {
+        let Some(run_it) = invocation(event, &self.emoji, os(), on_path) else {
             bail!("no notifier found (terminal-notifier, osascript or notify-send)");
         };
         run(&run_it);
@@ -60,10 +62,16 @@ fn os() -> Os {
 
 /// How to raise `event` on `os`, given which programs `found` says are
 /// installed; `None` when there is no way to.
-fn invocation(event: &Event, os: Os, found: impl Fn(&str) -> bool) -> Option<Invocation> {
-    let title = one_line(&event.title, TITLE_MAX);
+fn invocation(
+    event: &Event,
+    emoji: &Emoji,
+    os: Os,
+    found: impl Fn(&str) -> bool,
+) -> Option<Invocation> {
+    let rendered = style::format(event, emoji);
+    let title = one_line(&rendered.title, TITLE_MAX);
     let subtitle = event.subtitle.as_deref().map(|s| one_line(s, TITLE_MAX));
-    let body = one_line(&event.body, BODY_MAX);
+    let body = one_line(&rendered.line, TITLE_MAX * 2);
     // A web page, or a plete:// link `plete open` takes, parsed strictly.
     let url = event
         .link
@@ -162,6 +170,26 @@ fn is_executable(path: &Path) -> bool {
 mod tests {
     use super::*;
 
+    /// No emoji on what has no kind, so a title is as it was written.
+    fn none() -> Emoji {
+        Emoji::from([("other".to_string(), String::new())])
+    }
+
+    #[test]
+    fn the_title_and_body_are_the_render_of_the_event() {
+        let n = Event {
+            kind: "question".into(),
+            task: Some("fix-login".into()),
+            subtitle: Some("sub".into()),
+            body: "ship it now?\nmore".into(),
+            ..Event::default()
+        };
+        let run = invocation(&n, &Emoji::new(), Os::MacOs, |_| true).unwrap();
+        assert_eq!(run.argv[2], "❓ question from fix-login");
+        assert_eq!(run.argv[4], "ship it now?");
+        assert_eq!(run.argv[8], "sub");
+    }
+
     fn note(title: &str, body: &str, url: Option<&str>) -> Event {
         Event {
             title: title.into(),
@@ -179,7 +207,7 @@ mod tests {
             "created task fix-login",
             Some("https://x.test/1"),
         );
-        let run = invocation(&n, Os::MacOs, |_| true).unwrap();
+        let run = invocation(&n, &none(), Os::MacOs, |_| true).unwrap();
         assert_eq!(
             run.argv,
             [
@@ -203,7 +231,7 @@ mod tests {
     fn osascript_takes_the_text_as_arguments_not_script() {
         let hostile = r#"" & (do shell script "touch /tmp/pwned") & ""#;
         let n = note(hostile, hostile, None);
-        let run = invocation(&n, Os::MacOs, |_| false).unwrap();
+        let run = invocation(&n, &none(), Os::MacOs, |_| false).unwrap();
         assert_eq!(run.argv[0], "osascript");
         // The script is fixed; the text only ever follows it.
         let script: Vec<&String> = run.argv[1..7].iter().collect();
@@ -219,7 +247,7 @@ mod tests {
     #[test]
     fn osascript_never_reads_the_text_as_options() {
         let n = note(OPTION_TITLE, "-e body", None);
-        let run = invocation(&n, Os::MacOs, |_| false).unwrap();
+        let run = invocation(&n, &none(), Os::MacOs, |_| false).unwrap();
         let end = run.argv.iter().position(|a| a == "--").unwrap();
         assert_eq!(end, 7, "{:?}", run.argv);
         assert_eq!(run.argv[8], OPTION_TITLE.trim_start());
@@ -234,7 +262,7 @@ mod tests {
     fn osascript_hands_the_title_over_as_text() {
         let dir = tempfile::tempdir().unwrap();
         let n = note(OPTION_TITLE, "body", None);
-        let mut argv = invocation(&n, Os::MacOs, |_| false).unwrap().argv;
+        let mut argv = invocation(&n, &none(), Os::MacOs, |_| false).unwrap().argv;
         argv[4] = "return (item 1 of argv) & \"|\" & (count of argv)".into();
         let output = std::process::Command::new(&argv[0])
             .args(&argv[1..])
@@ -252,12 +280,12 @@ mod tests {
     #[test]
     fn notify_send_elsewhere_and_nothing_without_it() {
         let n = note("-t 0", "body", Some("https://x.test/1"));
-        let run = invocation(&n, Os::Other, |p| p == "notify-send").unwrap();
+        let run = invocation(&n, &none(), Os::Other, |p| p == "notify-send").unwrap();
         assert_eq!(
             run.argv,
             ["notify-send", "--", "-t 0", "sub\nbody\nhttps://x.test/1"]
         );
-        assert!(invocation(&n, Os::Other, |_| false).is_none());
+        assert!(invocation(&n, &none(), Os::Other, |_| false).is_none());
     }
 
     #[test]
@@ -271,7 +299,7 @@ mod tests {
     #[test]
     fn a_plete_link_is_opened_on_click_and_nothing_like_one_is() {
         let opens = |url: &str| {
-            let run = invocation(&note("t", "b", Some(url)), Os::MacOs, |_| true).unwrap();
+            let run = invocation(&note("t", "b", Some(url)), &none(), Os::MacOs, |_| true).unwrap();
             run.argv.iter().any(|a| a == "-open")
         };
         assert!(opens("plete://task/fix-login"));

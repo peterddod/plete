@@ -18,6 +18,7 @@ use crate::link;
 use crate::watch;
 use crate::worktrees::now_secs;
 
+use super::style::{self, Emoji};
 use super::web::{self, bad_token, Http, Ureq};
 use super::{dir, open_owned, openable_url, Down, Event, Notifier, Said, Tokens};
 
@@ -57,6 +58,8 @@ pub struct Slack {
     /// `[notify.slack] user`: the member id messages go to.
     pub user: Option<String>,
     pub home: PathBuf,
+    /// `[notify.emoji]`.
+    pub emoji: Emoji,
     pub http: Box<dyn Http>,
 }
 
@@ -137,7 +140,7 @@ impl Notifier for Slack {
         let now = now_secs();
         let mut links = web::load(&self.home, NAME).plete_links.unwrap_or(true);
         let post = |links: bool| {
-            let mut message = message(event, ci.as_deref(), now, links);
+            let mut message = message(event, &self.emoji, ci.as_deref(), now, links);
             message["channel"] = json!(channel);
             self.call("chat.postMessage", &token, &message)
         };
@@ -180,12 +183,14 @@ impl Notifier for Slack {
 // The message
 // ---------------------------------------------------------------------------
 
-/// `event` as `chat.postMessage`'s `text` and `blocks`; `plete://` links as
-/// links only if `links`.
-pub fn message(event: &Event, ci: Option<&str>, now: i64, links: bool) -> Value {
+/// `event` as `chat.postMessage`'s `text` (what a phone's preview shows:
+/// the rendered title and its line) and `blocks`; `plete://` links as links
+/// only if `links`.
+pub fn message(event: &Event, emoji: &Emoji, ci: Option<&str>, now: i64, links: bool) -> Value {
+    let rendered = style::format(event, emoji);
     let mut blocks = vec![json!({
         "type": "header",
-        "text": { "type": "plain_text", "text": cut(&header(event), HEADER_MAX) },
+        "text": { "type": "plain_text", "text": cut(&rendered.title, HEADER_MAX) },
     })];
     let summary = match event.body.trim() {
         "" => event.title.trim(),
@@ -275,7 +280,7 @@ pub fn message(event: &Event, ci: Option<&str>, now: i64, links: bool) -> Value 
                 .collect::<Vec<_>>(),
         }));
     }
-    json!({ "text": cut(&escape(event.title.trim()), SECTION_MAX), "blocks": blocks })
+    json!({ "text": cut(&escape(&rendered.text()), SECTION_MAX), "blocks": blocks })
 }
 
 /// Whether Slack's `error` says it would not take the blocks as they were.
@@ -288,31 +293,6 @@ fn report_id(event: &Event) -> Option<i64> {
     let id = event.reference.as_deref()?.strip_prefix('r')?;
     // `r41/user`: the same report, escalated to the user.
     id.split('/').next()?.parse().ok()
-}
-
-/// "Question #41 from task x", or the title.
-pub(super) fn header(event: &Event) -> String {
-    let from = event.task.as_deref().map(|slug| {
-        let what = match event.level {
-            Some(config::NotifyLevel::Manager) => "manager",
-            Some(config::NotifyLevel::Review) => "review",
-            Some(config::NotifyLevel::Assistant) => "the assistant",
-            _ => "task",
-        };
-        match event.level {
-            Some(config::NotifyLevel::Assistant) => what.to_string(),
-            _ => format!("{what} {slug}"),
-        }
-    });
-    let title = event.title.trim();
-    let title = title.strip_prefix("plete: ").unwrap_or(title);
-    match (event.kind.as_str(), report_id(event), from) {
-        ("question", Some(id), Some(from)) => format!("Question #{id} from {from}"),
-        ("blocked", Some(id), Some(from)) => format!("Blocked #{id}: {from}"),
-        ("done", Some(id), Some(from)) => format!("Done #{id}: {from}"),
-        _ if !title.is_empty() => title.to_string(),
-        _ => "plete".to_string(),
-    }
 }
 
 /// The command that acts on `event`, where there is one.
@@ -526,6 +506,7 @@ mod tests {
         make_dir(home).unwrap();
         let calls = Calls::default();
         let slack = Slack {
+            emoji: Emoji::new(),
             user: Some("U012AB3CD".into()),
             home: home.to_path_buf(),
             http: Box::new(Fake {
@@ -583,9 +564,13 @@ mod tests {
         let (method, _, posted) = &calls[1];
         assert_eq!(method, "chat.postMessage");
         assert_eq!(posted["channel"], "D1");
-        assert_eq!(posted["text"], "plete: task x has a question (#41)");
+        // What a phone's preview shows.
+        assert_eq!(
+            posted["text"],
+            "❓ question from x: Ship it &lt;now&gt; &amp; then?"
+        );
         let blocks = posted["blocks"].as_array().unwrap();
-        assert_eq!(blocks[0]["text"]["text"], "Question #41 from task x");
+        assert_eq!(blocks[0]["text"]["text"], "❓ question from x");
         assert_eq!(blocks[1]["text"]["text"], "Ship it &lt;now&gt; &amp; then?");
         let fields = texts(&blocks[2]);
         for want in [
@@ -730,14 +715,48 @@ mod tests {
             link: Some("https://example.com/x".into()),
             ..Event::default()
         };
-        let m = message(&event, None, 0, true);
+        let m = message(&event, &Emoji::new(), None, 0, true);
         let blocks = m["blocks"].as_array().unwrap();
-        assert_eq!(blocks[0]["text"]["text"], "Deployed");
+        assert_eq!(m["text"], "🔔 Deployed: all good");
+        assert_eq!(blocks[0]["text"]["text"], "🔔 Deployed");
         assert_eq!(blocks[1]["text"]["text"], "all good");
         let all = texts(&m);
         assert!(!all.contains("plete open"), "{all}");
         assert!(all.contains("\"url\":\"https://example.com/x\""), "{all}");
         assert!(!all.contains("*Age*"), "{all}");
+    }
+
+    #[test]
+    fn the_preview_text_is_the_rendered_title_and_line_for_each_kind() {
+        let text = |kind: &str, body: &str, emoji: &Emoji| {
+            let event = Event {
+                kind: kind.into(),
+                task: Some("fix-login".into()),
+                title: "old".into(),
+                body: body.into(),
+                ..Event::default()
+            };
+            let m = message(&event, emoji, None, 0, true);
+            // The long detail stays in the blocks.
+            assert_eq!(m["blocks"][1]["text"]["text"], body);
+            m["text"].as_str().unwrap().to_string()
+        };
+        let none = Emoji::new();
+        assert_eq!(
+            text("question", "ship it now?", &none),
+            "❓ question from fix-login: ship it now?"
+        );
+        assert_eq!(text("done", "merged", &none), "✅ fix-login done: merged");
+        assert_eq!(
+            text("review", "high risk", &none),
+            "👀 review needs you: high risk"
+        );
+        assert_eq!(text("whatever", "x", &none), "🔔 old: x");
+        let emoji = Emoji::from([("question".to_string(), "🤔".to_string())]);
+        assert_eq!(
+            text("question", "ship it now?", &emoji),
+            "🤔 question from fix-login: ship it now?"
+        );
     }
 
     #[test]

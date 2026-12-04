@@ -2709,7 +2709,7 @@ setup chat that walks you through plete's config.
   macOS, systemd `plete-notify.service` elsewhere). Backends: `desktop`
   (the default), `command`, `slack` and `ntfy`. `[[notify.rules]]` pick
   what is sent by kind, level and task; past `max_per_hour` (6) the rest of
-  the hour folds into one "N more"; the same thing for the same reason is
+  the hour folds into one "N more" (listing the titles as shown); the same thing for the same reason is
   sent once ([Notifications](#notifications)).
 - **Core events.** plete itself tells you of a question, block or done from
   a task directly under the assistant, or one started for you (`plete task
@@ -2801,6 +2801,7 @@ v0.14.0: #105, #107–#129.
 | `[notify] via` | `["desktop"]` | `desktop`, `command`, `slack`, `ntfy`; `[]` none |
 | `[notify] command` | | for `via = ["command"]` |
 | `[[notify.rules]]` kind, level, task, action | | first match decides |
+| `[notify.emoji]` `<kind>` | per kind | `question`, `signoff`, `done`, `blocked`, `stuck`, `review`, `ci`, `mention`, `release`, `budget`, `other`; `""` none |
 | `[notify] max_per_hour` | 6 | 0 never folds |
 | `[notify] events` | `true` | plete's own question/block/stuck notifications |
 | `[notify] stuck_blocked_mins` | 30 | a block open this long is stuck |
@@ -3804,14 +3805,27 @@ kind = ["review"]   # question, blocked, review, startup-prompt, action, grant, 
 level = ["review"]  # assistant, task or review
 task = []           # task slugs
 action = "ignore"   # or "notify"
+
+[notify.emoji]      # optional: the emoji shown for a kind; "" shows none
+question = "🤔"     # question, signoff, done, blocked, stuck, review, ci, mention, release, budget, other
 ```
+
+Every backend shows a notification the same way: an emoji and a short title
+(`❓ question from fix-login`, `✅ fix-login done`, `🚧 fix-login blocked`,
+`👀 review needs you`, `🔴 CI failing on #7`, `💬 mention`, `🚀 released`,
+`🧾 fix-login budget paused`; `🔔` and the old title for anything else), one
+line of detail (the first line of the body, cut to 140 characters), and a link:
+the PR, else the `plete://` link, else the `plete show` command. Slack's
+preview text reads `❓ question from fix-login: ship it now?`, with the long
+detail in the message; ntfy's body is the line and the link. A key in
+`[notify.emoji]` that names no kind is a config error.
 
 - `desktop`: `terminal-notifier` on macOS when it is installed (a click opens
   the link), else Notification Center via `osascript`, and `notify-send`
   elsewhere.
 - `command`: `[notify] command`, run directly, with the notification in
   `PLETE_NOTIFY_TITLE`, `PLETE_NOTIFY_SUBTITLE`, `PLETE_NOTIFY_BODY` and
-  `PLETE_NOTIFY_URL`. `PLETE_NOTIFY_CMD`, in the environment of the process that
+  `PLETE_NOTIFY_URL`, and the kind's emoji in `PLETE_NOTIFY_EMOJI`. `PLETE_NOTIFY_CMD`, in the environment of the process that
   sends, runs a command the same way in place of `desktop`.
 - `slack`: a direct message from your own Slack app (below).
 - `ntfy`: a push to an [ntfy](https://ntfy.sh) topic, for the ntfy app on

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{NotifyAction, NotifyConfig, NotifyRule};
 
-use super::{Event, Why};
+use super::{style, Event, Why};
 
 /// How long a `(why, ref)` already sent is remembered.
 const SEEN_SECS: i64 = 7 * 24 * 3600;
@@ -67,9 +67,13 @@ impl State {
         }
         if self.full(config.max_per_hour()) {
             match self.folded.len() < FOLDED_LISTED {
-                true => self
-                    .folded
-                    .push(event.title.chars().take(TITLE_KEPT).collect()),
+                true => self.folded.push(
+                    style::format(&event, config.emoji())
+                        .title
+                        .chars()
+                        .take(TITLE_KEPT)
+                        .collect(),
+                ),
                 false => self.more += 1,
             }
             return None;
@@ -208,9 +212,29 @@ action = "ignore"
         // An hour after the first, one goes: all three folded, in one.
         let more = state.unfold(&config, 10 + HOUR_SECS).unwrap();
         assert_eq!(more.title, "plete: 3 more notifications");
-        assert_eq!(more.body, "k2 title; k3 title; k4 title");
+        assert_eq!(more.body, "🔔 k2 title; 🔔 k3 title; 🔔 k4 title");
         assert!(state.folded.is_empty());
         assert!(state.unfold(&config, 10 + HOUR_SECS).is_none());
+    }
+
+    #[test]
+    fn a_fold_lists_the_rendered_titles() {
+        let config = config("max_per_hour = 1");
+        let mut state = State::default();
+        let done = Event {
+            kind: "done".into(),
+            task: Some("fix-login".into()),
+            ..Event::default()
+        };
+        let review = Event {
+            kind: "review".into(),
+            ..Event::default()
+        };
+        state.admit(&config, done.clone(), 0);
+        state.admit(&config, done, 0);
+        state.admit(&config, review, 0);
+        let more = state.unfold(&config, HOUR_SECS).unwrap();
+        assert_eq!(more.body, "✅ fix-login done; 👀 review needs you");
     }
 
     #[test]
@@ -234,7 +258,7 @@ action = "ignore"
         assert_eq!(more.title, "plete: 7 more notifications");
         assert_eq!(state.more, 0);
         assert!(
-            more.body.ends_with("k5 title; and 2 others"),
+            more.body.ends_with("🔔 k5 title; and 2 others"),
             "{}",
             more.body
         );

@@ -12,7 +12,8 @@ use serde_json::{json, Value};
 
 use crate::worktrees::now_secs;
 
-use super::slack::{act, age, ci_status, cut, has_plete_link, header, plete_link};
+use super::slack::{act, age, ci_status, cut, has_plete_link, plete_link};
+use super::style::{self, Emoji};
 use super::web::{self, bad_token, Http, Status, Ureq};
 use super::{openable_url, Down, Event, Notifier, Tokens, Why};
 
@@ -46,6 +47,8 @@ pub struct Ntfy {
     /// `[notify.ntfy] topic`.
     pub topic: Option<String>,
     pub home: PathBuf,
+    /// `[notify.emoji]`.
+    pub emoji: Emoji,
     /// The server, at `[notify.ntfy] server`.
     pub http: Box<dyn Http>,
 }
@@ -75,7 +78,7 @@ impl Notifier for Ntfy {
             self.http.call(
                 "",
                 token.as_deref(),
-                &message(topic, event, ci.as_deref(), now, links),
+                &message(topic, event, &self.emoji, ci.as_deref(), now, links),
             )
         };
         let published = match publish(links) {
@@ -127,11 +130,15 @@ fn status(e: &anyhow::Error) -> Option<u16> {
 
 /// `event` as ntfy's JSON publish body, for `topic`; `plete://` links as
 /// links only if `links`.
-pub fn message(topic: &str, event: &Event, ci: Option<&str>, now: i64, links: bool) -> Value {
-    let summary = match event.body.trim() {
-        "" => event.title.trim(),
-        body => body,
-    };
+pub fn message(
+    topic: &str,
+    event: &Event,
+    emoji: &Emoji,
+    ci: Option<&str>,
+    now: i64,
+    links: bool,
+) -> Value {
+    let rendered = style::format(event, emoji);
     let mut fields = Vec::new();
     if let Some(task) = &event.task {
         fields.push(format!("Task: {}", cut(task, FIELD_MAX)));
@@ -156,22 +163,15 @@ pub fn message(topic: &str, event: &Event, ci: Option<&str>, now: i64, links: bo
     if let Some(act) = act(event) {
         tail.push(act);
     }
-    if let Some(plete) = &plete {
-        tail.push(format!("plete open {plete}"));
-    }
+    // The line gives way, so the link, the command and the fields are kept.
+    tail.insert(0, rendered.link.clone());
     let tail = tail.join("\n");
-    // The summary gives way, so the command and the link are kept.
-    let room = MESSAGE_MAX.saturating_sub(tail.len() + 2);
-    let mut text = cut_bytes(summary, room);
-    if !tail.is_empty() {
-        if !text.is_empty() {
-            text.push_str("\n\n");
-        }
-        text.push_str(&tail);
+    let room = MESSAGE_MAX.saturating_sub(tail.len() + 1);
+    let mut text = cut_bytes(&rendered.line, room);
+    if !text.is_empty() {
+        text.push('\n');
     }
-    if text.is_empty() {
-        text = "plete".to_string();
-    }
+    text.push_str(&tail);
 
     let pr = event.pr.as_deref().filter(|u| openable_url(u));
     // A web page the event links to, unless it is the PR.
@@ -196,7 +196,7 @@ pub fn message(topic: &str, event: &Event, ci: Option<&str>, now: i64, links: bo
 
     let mut message = json!({
         "topic": topic,
-        "title": cut(&header(event), TITLE_MAX),
+        "title": cut(&rendered.title, TITLE_MAX),
         "message": cut_bytes(&text, MESSAGE_MAX),
         "priority": priority(event.why),
         "tags": tags(event),
@@ -306,6 +306,7 @@ mod tests {
         make_dir(home).unwrap();
         let calls = Calls::default();
         let ntfy = Ntfy {
+            emoji: Emoji::new(),
             topic: Some("plete-abc".into()),
             home: home.to_path_buf(),
             http: Box::new(Fake {
@@ -365,7 +366,7 @@ mod tests {
         let (token, m) = &calls[0];
         assert_eq!(token.as_deref(), Some("tk_abc"));
         assert_eq!(m["topic"], "plete-abc");
-        assert_eq!(m["title"], "Question #41 from task x");
+        assert_eq!(m["title"], "❓ question from x");
         assert_eq!(m["priority"], 4);
         assert_eq!(m["tags"], json!(["question"]));
         assert_eq!(m["click"], "https://github.com/acme/api/pull/7");
@@ -377,13 +378,47 @@ mod tests {
             ])
         );
         let text = m["message"].as_str().unwrap();
-        assert!(text.starts_with("Ship it <now> & then?\n\n"), "{text}");
+        assert!(
+            text.starts_with("Ship it <now> & then?\nhttps://github.com/acme/api/pull/7\n"),
+            "{text}"
+        );
         assert!(
             text.contains("Task: x · Where: assistant/x · Kind: question · Age: "),
             "{text}"
         );
-        assert!(text.contains("\nplete report answer 41 \"…\"\n"), "{text}");
-        assert!(text.ends_with("\nplete open plete://report/41"), "{text}");
+        assert!(text.ends_with("\nplete report answer 41 \"…\""), "{text}");
+    }
+
+    #[test]
+    fn the_body_always_carries_a_link() {
+        let at = |pr: Option<&str>, link: Option<&str>, reference: Option<&str>| {
+            let event = Event {
+                kind: "done".into(),
+                task: Some("t".into()),
+                body: "all merged".into(),
+                pr: pr.map(str::to_string),
+                link: link.map(str::to_string),
+                reference: reference.map(str::to_string),
+                ..Event::default()
+            };
+            let m = message("t", &event, &Emoji::new(), None, 0, true);
+            m["message"].as_str().unwrap().to_string()
+        };
+        assert!(at(
+            Some("https://github.com/a/b/pull/1"),
+            Some("plete://task/t"),
+            None
+        )
+        .starts_with("all merged\nhttps://github.com/a/b/pull/1\n"));
+        assert!(at(None, Some("plete://task/t"), None).starts_with("all merged\nplete://task/t\n"));
+        assert!(at(None, None, Some("r41")).starts_with("all merged\nplete show r41\n"));
+    }
+
+    #[test]
+    fn the_emoji_override_reaches_the_title() {
+        let emoji = Emoji::from([("question".to_string(), "🤔".to_string())]);
+        let m = message("t", &question(), &emoji, None, 0, true);
+        assert_eq!(m["title"], "🤔 question from x");
     }
 
     #[test]
@@ -400,28 +435,31 @@ mod tests {
         event.pr = None;
         event.why = Why::Finished;
         event.kind = "done".into();
-        let m = message("t", &event, None, 1000, true);
+        let m = message("t", &event, &Emoji::new(), None, 1000, true);
         assert_eq!(m["priority"], 3);
         assert_eq!(m["tags"], json!(["white_check_mark", "done"]));
         assert_eq!(m["click"], "plete://report/41");
         assert_eq!(m["actions"].as_array().unwrap().len(), 1);
         // Without plete links: the command stays, no click, no button.
-        let m = message("t", &event, None, 1000, false);
+        let m = message("t", &event, &Emoji::new(), None, 1000, false);
         assert!(m.get("click").is_none(), "{m}");
         assert!(m.get("actions").is_none(), "{m}");
         assert!(m["message"]
             .as_str()
             .unwrap()
-            .contains("plete open plete://report/41"));
+            .contains("\nplete://report/41\n"));
 
         event.why = Why::Info;
         event.link = Some("https://example.com/x".into());
-        let m = message("t", &event, None, 1000, true);
+        let m = message("t", &event, &Emoji::new(), None, 1000, true);
         assert_eq!(m["priority"], 2);
         assert_eq!(m["click"], "https://example.com/x");
         assert_eq!(m["actions"][0]["url"], "https://example.com/x");
         event.why = Why::Stuck;
-        assert_eq!(message("t", &event, None, 0, true)["priority"], 4);
+        assert_eq!(
+            message("t", &event, &Emoji::new(), None, 0, true)["priority"],
+            4
+        );
     }
 
     #[test]
@@ -429,14 +467,16 @@ mod tests {
         let mut event = question();
         event.body = "é".repeat(5000);
         event.subtitle = Some("ü".repeat(5000));
-        let m = message("t", &event, None, 0, true);
+        let m = message("t", &event, &Emoji::new(), None, 0, true);
         let text = m["message"].as_str().unwrap();
         assert!(text.len() <= MESSAGE_MAX, "{}", text.len());
         // The summary gives way; the command and the link stay.
         assert!(text.starts_with("éé"), "{text}");
-        assert!(text.contains("é…\n\nTask: x · Where: üü"), "{text}");
-        assert!(text.contains("\nplete report answer 41 \"…\"\n"), "{text}");
-        assert!(text.ends_with("\nplete open plete://report/41"), "{text}");
+        assert!(
+            text.contains("é…\nhttps://github.com/acme/api/pull/7\nTask: x · Where: üü"),
+            "{text}"
+        );
+        assert!(text.ends_with("\nplete report answer 41 \"…\""), "{text}");
         assert_eq!(cut_bytes("abc", 3), "abc");
         assert_eq!(cut_bytes("ab€d", 5), "ab…");
         assert_eq!(cut_bytes("ab€d", 4), "a…");
@@ -524,6 +564,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         make_dir(home.path()).unwrap();
         let ntfy = Ntfy {
+            emoji: Emoji::new(),
             topic: Some("plete-abc".into()),
             home: home.path().to_path_buf(),
             http: Box::new(http(server)),
