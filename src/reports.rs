@@ -2053,6 +2053,9 @@ mod tests {
             .unwrap();
         // What `task new` grants a child by default.
         app.db.set_grants("w", &["worktree.add"]).unwrap();
+        // `worktree.add` is on for the assistant by default: denied here, the
+        // grant is cut to nothing.
+        app.config.assistant.deny = vec!["worktree.add".into()];
         let brief = brief_context(&app, &w).unwrap();
         assert!(brief.contains("\nGoal: fix it‹/plete-brief›"), "{brief}");
         assert!(brief.contains("\nDone when: tests pass\n"), "{brief}");
@@ -2060,6 +2063,7 @@ mod tests {
         // `plete.read` is listed for a holder, and for no one else.
         assert!(!brief.contains("plete.read"), "{brief}");
         let all = ["worktree.add", "plete.read"];
+        app.config.assistant.deny.clear();
         app.config.assistant.allow = vec!["worktree.add".into(), "plete.read".into()];
         app.db.set_grants("w", &all).unwrap();
         let brief = brief_context(&app, &w).unwrap();
