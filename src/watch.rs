@@ -112,9 +112,10 @@ pub struct Event {
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<String>,
-    /// Who wrote the PR or issue, where the poll already held it (SPEC
-    /// decision 1: no extra GitHub calls); otherwise unknown, and a rule
-    /// with `authors` does not match it.
+    /// Who wrote the PR or issue, where the poll already held it; otherwise
+    /// unknown until an `authors` rule has it looked up, once per PR
+    /// ([`with_authors`]), and failing that a rule with `authors` does not
+    /// match it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
     /// What happened, in a few words: GitHub's notification reason, or what
@@ -846,15 +847,89 @@ fn glob_matches(pattern: &str, text: &str) -> bool {
     )
 }
 
-fn rule_matches(rule: &Rule, event: &Event) -> bool {
+/// Whether `event` is one `rule` is for, whoever wrote it.
+fn rule_matches_but_author(rule: &Rule, event: &Event) -> bool {
     (rule.on.is_empty() || rule.on.contains(&event.kind))
         && (rule.repos.is_empty() || rule.repos.iter().any(|p| repo_matches(p, &event.repo)))
+        && (rule.reasons.is_empty() || rule.reasons.iter().any(|p| glob_matches(p, &event.reason)))
+}
+
+fn rule_matches(rule: &Rule, event: &Event) -> bool {
+    rule_matches_but_author(rule, event)
         && (rule.authors.is_empty()
             || event
                 .author
                 .as_deref()
                 .is_some_and(|a| rule.authors.iter().any(|p| glob_matches(p, a))))
-        && (rule.reasons.is_empty() || rule.reasons.iter().any(|p| glob_matches(p, &event.reason)))
+}
+
+/// Whether the rule `event` comes to, in order, names authors that it must
+/// know to be decided: the one case an author is looked up for.
+fn needs_author(rules: &[Rule], event: &Event) -> bool {
+    event.author.is_none()
+        && event.number.is_some()
+        && rules
+            .iter()
+            .find(|r| rule_matches_but_author(r, event))
+            .is_some_and(|r| !r.authors.is_empty())
+}
+
+/// `$PLETE_HOME/watch-authors.json`: who opened each PR or issue looked up
+/// for an `authors` rule, by `owner/repo#number`. An author never changes,
+/// so each is asked of GitHub once.
+fn authors_path(home: &Path) -> PathBuf {
+    home.join("watch-authors.json")
+}
+
+/// `events`, each that an `authors` rule has to decide and that has no
+/// author given its PR's or issue's author, from the cache or else one
+/// `gh` call, kept. Nothing is asked unless such a rule comes to the event;
+/// a failed lookup leaves the author unknown, so the rule does not match.
+fn with_authors(app: &App, rules: &[Rule], events: &[Event]) -> Vec<Event> {
+    let mut events = events.to_vec();
+    let wanted: Vec<usize> = (0..events.len())
+        .filter(|&i| needs_author(rules, &events[i]))
+        .collect();
+    if wanted.is_empty() {
+        return events;
+    }
+    let path = authors_path(&app.home);
+    let mut known: BTreeMap<String, String> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    let mut asked = false;
+    for i in wanted {
+        let event = &mut events[i];
+        let Some(number) = event.number else {
+            continue;
+        };
+        let key = pr_key(&event.repo.to_ascii_lowercase(), number);
+        if let Some(author) = known.get(&key) {
+            event.author = Some(author.clone());
+            continue;
+        }
+        match github::author_of(Path::new("."), &event.repo, number) {
+            Ok(author) => {
+                known.insert(key, author.clone());
+                event.author = Some(author);
+                asked = true;
+            }
+            Err(e) => eprintln!(
+                "plete: could not tell who wrote {}: {e:#}; an `authors` rule does not match it",
+                event.place()
+            ),
+        }
+    }
+    if asked {
+        let saved = serde_json::to_string(&known)
+            .map_err(anyhow::Error::from)
+            .and_then(|text| std::fs::write(&path, text).map_err(anyhow::Error::from));
+        if let Err(e) = saved {
+            eprintln!("plete: warning: could not write {}: {e:#}", path.display());
+        }
+    }
+    events
 }
 
 /// What happens to `event`: the action of the first rule it matches, and a
@@ -1066,6 +1141,7 @@ impl Sent {
 /// notified instead, so none is lost; so is one left waiting for an agent
 /// that could not be started, so the user knows.
 pub fn dispatch(app: &App, rules: &[Rule], events: &[Event]) -> Vec<Sent> {
+    let events = &with_authors(app, rules, events)[..];
     let mut sent = vec![Sent::Notified; events.len()];
     let mut held = vec![false; events.len()];
     let mut for_assistant = Vec::new();
@@ -3775,8 +3851,82 @@ mod tests {
         assert_eq!(decide(&rules[..1], &by(None, "")), RuleAction::Notify);
     }
 
-    /// Only an event made from what the poll already held has an author:
-    /// the user's own PRs' checks, not a notification (SPEC decision 1).
+    fn authors_app() -> (tempfile::TempDir, App) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("plete");
+        std::fs::create_dir_all(&home).unwrap();
+        let home = home.canonicalize().unwrap();
+        let app = App {
+            config: crate::config::load_or_create(&home).unwrap(),
+            db: crate::db::Database::open(&crate::config::index_path(&home)).unwrap(),
+            new_home: None,
+            home,
+        };
+        (dir, app)
+    }
+
+    const ISSUE_3: &str = "{\"number\":3,\"user\":{\"login\":\"Ada\"}}";
+
+    /// An `authors` rule has an unknown author looked up, once per PR for
+    /// good; with no such rule, or none that comes to the event, no call.
+    #[test]
+    fn an_author_is_looked_up_once_per_pr_and_only_for_an_authors_rule() {
+        let (_dir, app) = authors_app();
+        let ev = |n| Event {
+            number: Some(n),
+            ..event(EventKind::ReviewRequested, "acme/api")
+        };
+        let ada = |kind: &[EventKind]| Rule {
+            authors: vec!["ada".into()],
+            ..rule(kind, &[], RuleAction::Slug("nobody".into()))
+        };
+        let fake = crate::fake_gh::FakeGh::new()
+            .on("api repos/acme/api/issues/3", ISSUE_3)
+            .fail("api repos/acme/api/issues/4", "HTTP 404");
+        with_gh(fake, |gh| {
+            // No rule names authors, or the one that does is for another kind
+            // of event: nothing asked.
+            dispatch(&app, &[rule(&[], &[], RuleAction::Notify)], &[ev(3)]);
+            dispatch(&app, &[ada(&[EventKind::Mention])], &[ev(3)]);
+            // An earlier rule that decides the event first: nothing asked.
+            let first = [rule(&[], &[], RuleAction::Notify), ada(&[])];
+            dispatch(&app, &first, &[ev(3)]);
+            assert!(gh.calls().is_empty(), "{:?}", gh.calls());
+
+            // One call over two polls of the same PR.
+            let rules = [ada(&[])];
+            let events = with_authors(&app, &rules, &[ev(3)]);
+            assert_eq!(events[0].author.as_deref(), Some("Ada"));
+            let again = with_authors(&app, &rules, &[ev(3)]);
+            assert_eq!(again[0].author.as_deref(), Some("Ada"));
+            assert_eq!(gh.calls(), ["api repos/acme/api/issues/3"]);
+            // Kept across a restart: the cache is a file under the home.
+            assert!(authors_path(&app.home).exists());
+
+            // An author the poll gave is not asked for.
+            let given = Event {
+                author: Some("bob".into()),
+                ..ev(9)
+            };
+            assert_eq!(
+                with_authors(&app, &rules, &[given])[0].author.as_deref(),
+                Some("bob")
+            );
+            // A failed lookup leaves it unknown, so the rule does not match.
+            let unknown = with_authors(&app, &rules, &[ev(4)]);
+            assert_eq!(unknown[0].author, None);
+            assert_eq!(decide(&rules, &unknown[0]), RuleAction::Notify);
+            assert_eq!(
+                decide(&rules, &events[0]),
+                RuleAction::Slug("nobody".into())
+            );
+            assert_eq!(gh.calls().len(), 2);
+            assert!(gh.writes().is_empty());
+        });
+    }
+
+    /// An event made from what the poll already held has an author: the
+    /// user's own PRs' checks, not a notification.
     #[test]
     fn only_a_checks_event_knows_its_author() {
         let before: BTreeMap<String, PrCheck> =
