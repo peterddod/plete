@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -430,6 +431,11 @@ pub struct NotifyConfig {
     /// The `ntfy` backend (`[notify.ntfy]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ntfy: Option<NtfyConfig>,
+
+    /// The emoji shown for a kind of notification (`[notify.emoji]`,
+    /// `question = "🤔"`); `""` shows none. The kinds are `notify::style`'s.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub emoji: BTreeMap<String, String>,
 }
 
 /// `[notify.slack]` in config.toml.
@@ -472,6 +478,13 @@ impl NotifyConfig {
             && self.stuck_ci_failures.is_none()
             && self.slack.is_none()
             && self.ntfy.is_none()
+            && self.emoji.is_empty()
+    }
+
+    /// `[notify.emoji]`; [`crate::notify::check`] refuses a key that names
+    /// no kind.
+    pub fn emoji(&self) -> &BTreeMap<String, String> {
+        &self.emoji
     }
 
     pub fn events(&self) -> bool {
@@ -1753,7 +1766,9 @@ pub fn load_or_create(home: &Path) -> Result<Config> {
     let path = config_path(home);
     if path.exists() {
         let text = std::fs::read_to_string(&path).context("read config")?;
-        toml::from_str(&text).context("parse config")
+        let config: Config = toml::from_str(&text).context("parse config")?;
+        crate::notify::style::check(config.notify.emoji()).map_err(|e| anyhow!(e))?;
+        Ok(config)
     } else {
         let config = Config::default();
         let text = toml::to_string_pretty(&config).context("serialize config")?;
