@@ -932,13 +932,14 @@ fn with_authors(app: &App, rules: &[Rule], events: &[Event]) -> Vec<Event> {
     events
 }
 
-/// What happens to `event`: the action of the first rule it matches, and a
-/// notification when it matches none.
+/// What happens to `event`: the action of the first rule it matches, and the
+/// assistant's, kept quietly for `plete brief`, when it matches none: GitHub
+/// tells the user already.
 pub fn decide(rules: &[Rule], event: &Event) -> RuleAction {
     rules
         .iter()
         .find(|r| rule_matches(r, event))
-        .map_or(RuleAction::Notify, |r| r.action.clone())
+        .map_or(RuleAction::Assistant, |r| r.action.clone())
 }
 
 // ---------------------------------------------------------------------------
@@ -1122,6 +1123,8 @@ pub enum Sent {
     /// A review started for a review request, by the review's slug.
     ReviewStarted(String),
     Notified,
+    /// Dropped by an `action = "ignore"` rule.
+    Ignored,
 }
 
 impl Sent {
@@ -1132,6 +1135,7 @@ impl Sent {
             Sent::Review(slug) => format!("review {slug}"),
             Sent::ReviewStarted(slug) => format!("review {slug} (started)"),
             Sent::Notified => "notified".to_string(),
+            Sent::Ignored => "ignored".to_string(),
         }
     }
 }
@@ -1143,7 +1147,6 @@ impl Sent {
 pub fn dispatch(app: &App, rules: &[Rule], events: &[Event]) -> Vec<Sent> {
     let events = &with_authors(app, rules, events)[..];
     let mut sent = vec![Sent::Notified; events.len()];
-    let mut held = vec![false; events.len()];
     let mut for_assistant = Vec::new();
     let mut for_tasks: BTreeMap<String, Vec<(usize, &Event)>> = BTreeMap::new();
     // The signed-in login, asked for once and only if a review rule needs it.
@@ -1151,6 +1154,7 @@ pub fn dispatch(app: &App, rules: &[Rule], events: &[Event]) -> Vec<Sent> {
     for (i, event) in events.iter().enumerate() {
         match decide(rules, event) {
             RuleAction::Notify => {}
+            RuleAction::Ignore => sent[i] = Sent::Ignored,
             RuleAction::Review => match auto_review(app, event, &mut me) {
                 AutoReview::Started(slug) => sent[i] = Sent::ReviewStarted(slug),
                 AutoReview::Notify => {}
@@ -1164,9 +1168,8 @@ pub fn dispatch(app: &App, rules: &[Rule], events: &[Event]) -> Vec<Sent> {
                     let agent = TmuxAgent::new(app, &task);
                     match messages::deliver(&dir, &agent, &task_message(event), Sender::Agent, None)
                     {
-                        Ok(delivered) => {
+                        Ok(_) => {
                             sent[i] = Sent::Task(task.slug.clone());
-                            held[i] = still_notified(delivered);
                         }
                         Err(e) => {
                             eprintln!("plete: could not tell task {}: {e:#}", task.slug);
@@ -1185,9 +1188,8 @@ pub fn dispatch(app: &App, rules: &[Rule], events: &[Event]) -> Vec<Sent> {
                             Sender::Agent,
                             None,
                         ) {
-                            Ok(delivered) => {
+                            Ok(_) => {
                                 sent[i] = Sent::Review(review.slug.clone());
-                                held[i] = still_notified(delivered);
                             }
                             Err(e) => {
                                 eprintln!("plete: could not tell review {}: {e:#}", review.slug);
@@ -1242,10 +1244,9 @@ pub fn dispatch(app: &App, rules: &[Rule], events: &[Event]) -> Vec<Sent> {
                 messages::number_if_quiet(app, tasks::role(app, &target), &dir, Some(meta), &text)
                     .unwrap_or(None);
             match messages::deliver(&dir, &agent, &text, Sender::Agent, meta) {
-                Ok(delivered) => {
+                Ok(_) => {
                     for &i in &carried {
                         sent[i] = Sent::Task(target.slug.clone());
-                        held[i] = still_notified(delivered);
                     }
                 }
                 Err(e) => {
@@ -1271,10 +1272,9 @@ pub fn dispatch(app: &App, rules: &[Rule], events: &[Event]) -> Vec<Sent> {
     for (text, carried) in batches {
         let meta = watch_meta(events, &carried);
         match assistant::deliver(app, &text, true, Some(meta)) {
-            Ok((delivered, _)) => {
+            Ok(_) => {
                 for &i in &carried {
                     sent[i] = Sent::Assistant;
-                    held[i] = still_notified(delivered);
                 }
             }
             Err(e) => {
@@ -1282,12 +1282,20 @@ pub fn dispatch(app: &App, rules: &[Rule], events: &[Event]) -> Vec<Sent> {
             }
         }
     }
-    let notified: Vec<&Event> = events
-        .iter()
-        .zip(sent.iter().zip(&held))
-        .filter(|(_, (s, held))| **s == Sent::Notified || **held)
-        .map(|(e, _)| e)
-        .collect();
+    // Only what a rule routes to `notify` (or no agent could be given)
+    // tells the user; the rest is kept for the brief, with why.
+    let mut notified: Vec<&Event> = Vec::new();
+    for (event, to) in events.iter().zip(&sent) {
+        let routed = match to {
+            Sent::Notified => scope::Routed::Notify,
+            Sent::Ignored => scope::Routed::Ignored,
+            _ => scope::Routed::Handled,
+        };
+        match scope::watch_wanted(routed) {
+            d if d.push => notified.push(event),
+            d => scope::suppress(app, &github_notification(event), d.reason),
+        }
+    }
     notify_events(app, &notified);
     sent
 }
@@ -1436,8 +1444,10 @@ fn start_review(
     }
     let waiting = matches!(delivered, Delivered::StartQueued { .. });
     let link = Some(event.url.clone()).filter(|u| notify::openable_url(u));
-    notify::event(
+    // Started, or queued: not the user's to act on yet; kept for the brief.
+    scope::tell(
         app,
+        scope::review_wanted(scope::Stage::Started),
         notify::Event {
             kind: "review".into(),
             level: Some(config::NotifyLevel::Review),
@@ -1508,12 +1518,16 @@ fn pr_origin(app: &App, event: &Event) -> Result<scope::Origin> {
     }
 }
 
-/// Whether an event delivered as `delivered` is notified as well: only
-/// when its agent could not be started, or it was kept for the assistant's
-/// `plete brief`, which nothing starts. Paused, or waiting on `max_live`,
-/// it is not lost: it gets it once resumed or started.
-fn still_notified(delivered: Delivered) -> bool {
-    matches!(delivered, Delivered::Held | Delivered::Stored)
+/// `event` as a notification.
+fn github_notification(event: &Event) -> notify::Event {
+    notify::Event {
+        kind: event.kind.name().into(),
+        title: format!("GitHub: {}", event.kind.label()),
+        subtitle: Some(event.place()).filter(|p| !p.is_empty()),
+        body: event.title.clone(),
+        link: Some(event.url.clone()).filter(|u| !u.is_empty()),
+        ..notify::Event::default()
+    }
 }
 
 /// A desktop notification for each of `events`, or one for them all when
@@ -1521,18 +1535,7 @@ fn still_notified(delivered: Delivered) -> bool {
 fn notify_events(app: &App, events: &[&Event]) {
     if events.len() <= NOTIFY_EACH {
         for event in events {
-            let place = event.place();
-            notify::event(
-                app,
-                notify::Event {
-                    kind: event.kind.name().into(),
-                    title: format!("GitHub: {}", event.kind.label()),
-                    subtitle: Some(place).filter(|p| !p.is_empty()),
-                    body: event.title.clone(),
-                    link: Some(event.url.clone()).filter(|u| !u.is_empty()),
-                    ..notify::Event::default()
-                },
-            );
+            notify::event(app, github_notification(event));
         }
         return;
     }
@@ -3081,23 +3084,7 @@ mod tests {
     }
 
     #[test]
-    fn only_an_agent_that_could_not_be_started_is_notified_as_well() {
-        for (delivered, notified) in [
-            (Delivered::Typed, false),
-            (Delivered::Queued, false),
-            (Delivered::Started, false),
-            (Delivered::Held, true),
-            (Delivered::Paused, false),
-            (Delivered::StartQueued { live: 1, max: 1 }, false),
-            (Delivered::Wake, false),
-            (Delivered::Stored, true),
-        ] {
-            assert_eq!(still_notified(delivered), notified, "{delivered:?}");
-        }
-    }
-
-    #[test]
-    fn the_first_matching_rule_decides_and_none_means_notify() {
+    fn the_first_matching_rule_decides_and_none_means_the_assistant() {
         let rules = [
             rule(
                 &[EventKind::ReviewRequested],
@@ -3132,7 +3119,7 @@ mod tests {
         );
         assert_eq!(
             decide_for(EventKind::Mention, "acme/api"),
-            RuleAction::Notify
+            RuleAction::Assistant
         );
         assert_eq!(
             decide_for(EventKind::Mention, "acme/web"),
@@ -3140,7 +3127,7 @@ mod tests {
         );
         assert_eq!(
             decide(&[], &event(EventKind::CiFailed, "a/b")),
-            RuleAction::Notify
+            RuleAction::Assistant
         );
     }
 
@@ -3847,8 +3834,8 @@ mod tests {
         assert_eq!(go(&other_repo), RuleAction::Assistant);
         let unknown = Event { author: None, ..ci };
         assert_eq!(go(&unknown), RuleAction::Assistant);
-        // Nothing matches: notified.
-        assert_eq!(decide(&rules[..1], &by(None, "")), RuleAction::Notify);
+        // Nothing matches: the assistant's, kept for the brief.
+        assert_eq!(decide(&rules[..1], &by(None, "")), RuleAction::Assistant);
     }
 
     fn authors_app() -> (tempfile::TempDir, App) {
@@ -3915,7 +3902,7 @@ mod tests {
             // A failed lookup leaves it unknown, so the rule does not match.
             let unknown = with_authors(&app, &rules, &[ev(4)]);
             assert_eq!(unknown[0].author, None);
-            assert_eq!(decide(&rules, &unknown[0]), RuleAction::Notify);
+            assert_eq!(decide(&rules, &unknown[0]), RuleAction::Assistant);
             assert_eq!(
                 decide(&rules, &events[0]),
                 RuleAction::Slug("nobody".into())

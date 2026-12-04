@@ -1730,8 +1730,13 @@ fn run(app: &App, id: &str, me: u32) -> Result<()> {
             .iter()
             .find(|(key, _)| key == "PLETE_PR_URL")
             .map(|(_, url)| url.as_str());
-        crate::notify::event(
+        let stage = match code {
+            0 => crate::notify::scope::Stage::Ready,
+            _ => crate::notify::scope::Stage::Failed,
+        };
+        crate::notify::scope::tell(
             app,
+            crate::notify::scope::review_wanted(stage),
             crate::notify::Event {
                 why: crate::notify::Why::Finished,
                 kind: "review".into(),

@@ -2296,10 +2296,16 @@ mod tests {
     }
 
     #[test]
-    fn a_task_under_the_assistant_tells_the_user_its_asks_and_done() {
+    fn a_task_under_the_assistant_tells_the_user_its_asks_and_done_once_notify_is_on() {
         let (_dir, app, w) = lab();
         let _ = send(&app, &w, ReportKind::Progress, "half way", false, false).unwrap();
         assert!(told(&app).is_empty(), "progress tells nobody");
+        // Being directly under the assistant is no reason to tell: notify is.
+        let _ = send(&app, &w, ReportKind::Question, "first?", false, false).unwrap();
+        let _ = send(&app, &w, ReportKind::Done, "early", false, false).unwrap();
+        assert!(told(&app).is_empty(), "notify is not on");
+        clear_told(&app);
+        app.db.set_task_notify("w", Some(true)).unwrap();
         let (q, _) = send(&app, &w, ReportKind::Question, "which DB?", false, false).unwrap();
         let (b, _) = send(&app, &w, ReportKind::Blocked, "no key", false, false).unwrap();
         let (d, _) = send(&app, &w, ReportKind::Done, "PR #7", false, false).unwrap();
@@ -2377,12 +2383,12 @@ mod tests {
             Origin::review(&app, &r).unwrap()
         };
         let by_root = review(Some(&root.id));
-        assert!(by_root.top_level && !by_root.user_started);
+        assert!(!by_root.notify);
         assert_eq!(by_root.level, Some(NotifyLevel::Review));
         let by_user = review(None);
-        assert!(!by_user.top_level && by_user.user_started);
+        assert!(by_user.notify);
         let by_manager = review(Some("sub"));
-        assert!(!by_manager.top_level && !by_manager.user_started);
+        assert!(!by_manager.notify);
         assert!(!scope::wanted(&by_manager, Raised::Done));
         assert!(scope::wanted(&by_manager, Raised::Stuck));
     }
@@ -2421,6 +2427,7 @@ mod tests {
     fn a_wait_on_the_user_under_the_assistant_tells_them_off_the_push_path() {
         let (_dir, mut app) = ask_lab();
         let api = app.db.get_task("api").unwrap().unwrap();
+        app.db.set_task_notify("api", Some(true)).unwrap();
         let body = "waiting on a prompt only the user can answer";
         let (id, delivered) = auto_status(&app, &api, StatusEvent::Waiting, body, 5, 0)
             .unwrap()
