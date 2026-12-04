@@ -442,6 +442,7 @@ fn run(command: Option<Commands>, wake: Option<waiter::WakeEnv>) -> Result<()> {
                     pr,
                     agent,
                     cold,
+                    wake,
                     delegation,
                 } => commands::task::new(
                     &app,
@@ -456,9 +457,13 @@ fn run(command: Option<Commands>, wake: Option<waiter::WakeEnv>) -> Result<()> {
                         pr,
                         agent: agent.as_deref(),
                         cold,
+                        wake: wake.as_deref(),
                         delegation: &delegation,
                     },
                 )?,
+                TaskCommands::Wake { name, interval } => {
+                    commands::task::wake(&app, &name, interval.as_deref())?
+                }
                 TaskCommands::Send {
                     name,
                     message,

@@ -651,6 +651,16 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX task_issues_issue ON task_issues(repo_id, number);
     ",
+    // v21: standing agents. `wake_secs` is how often an idle task's agent is
+    // woken (NULL: never) and `last_wake_at` when it last was; `turns` is the
+    // turns a session has ended, which rotation counts (the task's budget
+    // only holds the sum). Additive and nullable or defaulted; a rebuild of
+    // `tasks` must copy the first two.
+    "
+    ALTER TABLE tasks ADD COLUMN wake_secs INTEGER;
+    ALTER TABLE tasks ADD COLUMN last_wake_at INTEGER;
+    ALTER TABLE task_sessions ADD COLUMN turns INTEGER NOT NULL DEFAULT 0;
+    ",
 ];
 
 /// A repository in the index. Its trunk is in the store, except for one
@@ -1164,6 +1174,46 @@ mod tests {
         assert!(!has_table(&db, "worktrees"));
         assert_eq!(db.list_tasks(None).unwrap().len(), 1);
         assert_eq!(db.list_repos(None).unwrap().len(), 1);
+    }
+
+    /// v21: a v20 index gains the wake and turn columns, empty, and what is
+    /// set in them survives a reopen.
+    #[test]
+    fn a_v20_index_gains_wake_and_session_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        let before = MIGRATIONS.len() - 1;
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(BASELINE).unwrap();
+            for m in &MIGRATIONS[..before] {
+                conn.execute_batch(m).unwrap();
+            }
+            conn.execute_batch(&format!(
+                "PRAGMA user_version = {before};
+                 INSERT INTO tasks (id, slug, name, kind, created_at, last_activity)
+                     VALUES ('t', 'watcher', 'watcher', 'work', 1, 1);
+                 INSERT INTO task_sessions (session_id, task_id, name, created_at, last_activity)
+                     VALUES ('s1', 't', 'watcher', 5, 5);"
+            ))
+            .unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), MIGRATIONS.len() as i64);
+        assert_eq!(db.wake("t").unwrap(), (None, None));
+        assert_eq!(db.session_age("s1").unwrap(), Some((0, 5)));
+        db.set_wake("t", Some(900)).unwrap();
+        db.touch_wake("t", 1234).unwrap();
+        db.add_session_turn("s1").unwrap();
+        db.add_session_turn("s1").unwrap();
+        drop(db);
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.wake("t").unwrap(), (Some(900), Some(1234)));
+        assert_eq!(db.session_age("s1").unwrap(), Some((2, 5)));
+        db.set_wake("t", None).unwrap();
+        assert_eq!(db.wake("t").unwrap(), (None, Some(1234)));
+        // A session that is not there has no age.
+        assert_eq!(db.session_age("nope").unwrap(), None);
     }
 
     /// v16: a manager becomes a work task started as the planner, keeping
@@ -2038,9 +2088,9 @@ mod tests {
 
     #[test]
     fn an_index_before_the_issue_migration_gains_task_issues_after_a_backup() {
-        // `task_issues` is this entry of `MIGRATIONS`, the last.
+        // `task_issues` is the 20th entry of `MIGRATIONS`.
         const ISSUES: usize = 20;
-        assert_eq!(MIGRATIONS.len(), ISSUES);
+        assert!(MIGRATIONS.len() >= ISSUES);
         let before = ISSUES - 1;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("index.db");
@@ -2084,7 +2134,7 @@ mod tests {
         };
         let old_rows = dump(&path);
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), ISSUES as i64);
+        assert_eq!(db.schema_version().unwrap(), MIGRATIONS.len() as i64);
         assert!(db.task_issues().unwrap().is_empty());
         assert_eq!(db.list_task_prs("t").unwrap().len(), 1);
 
@@ -2101,7 +2151,13 @@ mod tests {
         assert!(name.starts_with(&format!("index-v{before}-")), "{name}");
         // The backup is the index as it was; the rows it had are as they were.
         assert_eq!(dump(&backups[0]), old_rows);
-        assert_eq!(dump(&path), old_rows);
+        // Later migrations add empty columns to `tasks` (`wake_secs`,
+        // `last_wake_at`); what was there is as it was.
+        let now: Vec<String> = dump(&path)
+            .iter()
+            .map(|r| r.strip_suffix("|Null|Null").unwrap_or(r).to_string())
+            .collect();
+        assert_eq!(now, old_rows);
     }
 
     #[test]

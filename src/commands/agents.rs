@@ -81,6 +81,13 @@ fn reads_everything(p: &Profile) -> bool {
         .is_some_and(|allow| allow.iter().any(|name| name.trim() == "plete.read"))
 }
 
+/// The warning for a profile that sets `wake` while `plete watch` is not
+/// running.
+fn wake_warning(app: &App, p: &Profile) -> Option<String> {
+    p.settings.wake.as_ref()?;
+    crate::watch::watcher_warning(app, "wake-ups")
+}
+
 /// What `plete agents ls` says of a profile: its description, then a
 /// marker when it reads everything.
 fn description_cell(p: &Profile) -> String {
@@ -120,6 +127,9 @@ pub fn show(app: &App, name: &str, project: Option<&str>) -> Result<()> {
             "plete: profile {name}: built-in; `plete agents new {name} --from {name}` \
              makes a copy of your own to edit"
         ),
+    }
+    if let Some(line) = wake_warning(app, &profile) {
+        eprintln!("{line}");
     }
     if reads_everything(&profile) {
         eprintln!(
