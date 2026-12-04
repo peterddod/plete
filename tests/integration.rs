@@ -3488,6 +3488,15 @@ fn task_open_runs_claude_in_tmux_with_plete_hooks() {
             "Bash(gh pr diff:*)",
             "Bash(gh run view:*)",
             "Bash(gh run list:*)",
+            "Bash(gh pr list:*)",
+            "Bash(gh pr status:*)",
+            "Bash(gh issue view:*)",
+            "Bash(gh issue list:*)",
+            "Bash(gh repo view:*)",
+            "Bash(git push origin:*)",
+            "Bash(git push -u origin:*)",
+            "Bash(git push --set-upstream origin:*)",
+            "Bash(git push --force-with-lease:*)",
             "Bash(gh pr create:*)"
         ])
     );
@@ -9948,6 +9957,25 @@ fn the_user_and_the_assistant_start_and_quiet_tasks_for_the_user() {
     assert!(notify_flags_of(&lab, &x).1);
 }
 
+/// `deny = [...]` of the capabilities the assistant holds by default, less
+/// those `allow` (a TOML list body) names, so a test sees only what it allows.
+fn deny_unless(allow: &str) -> String {
+    let denied: Vec<String> = [
+        "task.create",
+        "task.send",
+        "task.archive",
+        "worktree.add",
+        "review.start",
+        "project.read",
+        "repo.clone",
+    ]
+    .iter()
+    .filter(|c| !allow.contains(*c))
+    .map(|c| format!("\"{c}\""))
+    .collect();
+    format!("deny = [{}]\n", denied.join(", "))
+}
+
 /// A task's `notify` column: `None` while nothing has decided.
 #[cfg(unix)]
 fn notify_of(lab: &StoreLab, task_id: &str) -> Option<bool> {
@@ -10860,11 +10888,7 @@ fn only_a_caller_holding_repo_clone_clones_through_a_worktree() {
             format!(
                 "scan_roots = []\n[assistant]\nnotify = false\n{}allow = [{allow}]\n",
                 // On by default: denied until the test allows it.
-                if allow.contains("task.create") {
-                    ""
-                } else {
-                    "deny = [\"task.create\"]\n"
-                }
+                deny_unless(allow)
             ),
         )
         .unwrap();
@@ -11190,8 +11214,11 @@ fn a_manager_makes_and_reaches_only_its_own_subtree() {
     let lab = StoreLab::new();
     std::fs::write(
         lab.home().join("config.toml"),
-        "scan_roots = []\n[assistant]\nallow = [\"task.create\", \"worktree.add\", \
-         \"manager.grant\", \"pr.merge\"]\n",
+        format!(
+            "scan_roots = []\n[assistant]\n{}allow = [\"task.create\", \"worktree.add\", \
+             \"manager.grant\", \"pr.merge\"]\n",
+            deny_unless("task.create worktree.add")
+        ),
     )
     .unwrap();
     let api = lab.new_task_with("api", &["--parent", "assistant"]);
@@ -12366,6 +12393,11 @@ fn a_manager_runs_its_own_subtree_and_nothing_else() {
         "gh pr diff",
         "gh run view",
         "gh run list",
+        "gh pr list",
+        "gh pr status",
+        "gh issue view",
+        "gh issue list",
+        "gh repo view",
         "plete prs",
         "plete path",
         "plete task ls",
@@ -12401,6 +12433,10 @@ fn a_manager_runs_its_own_subtree_and_nothing_else() {
         "plete manager pause",
         "plete manager resume",
         "plete manager stop",
+        "git push origin",
+        "git push -u origin",
+        "git push --set-upstream origin",
+        "git push --force-with-lease",
         "gh pr create",
     ]
     .iter()
@@ -13019,8 +13055,11 @@ fn running_tree(lab: &StoreLab, tmux: &std::path::Path) -> (String, String, Vec<
     // Today's push delivery, as `[assistant] push = true` keeps it.
     std::fs::write(
         lab.home().join("config.toml"),
-        "scan_roots = []\n[assistant]\nnotify = false\npush = true\nallow = [\"task.create\", \
-         \"task.send\", \"worktree.add\"]\n",
+        format!(
+            "scan_roots = []\n[assistant]\nnotify = false\npush = true\n{}allow = [\"task.create\", \
+             \"task.send\", \"worktree.add\"]\n",
+            deny_unless("task.create task.send worktree.add")
+        ),
     )
     .unwrap();
     lab.clone_repo("widget");
@@ -13559,6 +13598,11 @@ fn archive_and_unarchive_recursive_take_a_managers_tree() {
 #[test]
 fn a_task_with_a_parent_may_only_add_worktrees_to_itself() {
     let lab = StoreLab::new();
+    std::fs::write(
+        lab.home().join("config.toml"),
+        format!("scan_roots = []\n[assistant]\n{}", deny_unless("")),
+    )
+    .unwrap();
     lab.clone_repo("widget");
     lab.new_task_with("x", &["--parent", "assistant"]);
     let y = lab.new_task_with("y", &[]);
@@ -14445,6 +14489,11 @@ fn an_orphan_with_its_environment_stripped_escapes_local_identity_5_7() {
 #[test]
 fn hooks_tell_the_parent_when_its_task_waits_or_ends() {
     let lab = StoreLab::new();
+    std::fs::write(
+        lab.home().join("config.toml"),
+        format!("scan_roots = []\n[assistant]\n{}", deny_unless("")),
+    )
+    .unwrap();
     let x = lab.new_task_with("x", &["--parent", "assistant", "--goal", "fix the login"]);
     let y = lab.new_task_with("y", &[]);
     let x_dir = lab.home().join("tasks/x");
@@ -14640,6 +14689,15 @@ fn a_node_launch_carries_deny_rules() {
             "Bash(gh pr diff:*)",
             "Bash(gh run view:*)",
             "Bash(gh run list:*)",
+            "Bash(gh pr list:*)",
+            "Bash(gh pr status:*)",
+            "Bash(gh issue view:*)",
+            "Bash(gh issue list:*)",
+            "Bash(gh repo view:*)",
+            "Bash(git push origin:*)",
+            "Bash(git push -u origin:*)",
+            "Bash(git push --set-upstream origin:*)",
+            "Bash(git push --force-with-lease:*)",
             "Bash(gh pr create:*)"
         ])
     );
@@ -15585,6 +15643,11 @@ fn agents_tab_makes_a_planner_under_a_node() {
         return;
     }
     let lab = StoreLab::new();
+    std::fs::write(
+        lab.home().join("config.toml"),
+        format!("scan_roots = []\n[assistant]\n{}", deny_unless("")),
+    )
+    .unwrap();
     let scratch = TempDir::new().unwrap();
     let tmux = stub_tmux(scratch.path());
     multi_session(&tmux);
