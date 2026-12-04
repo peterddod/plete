@@ -1198,7 +1198,7 @@ pub const HELD_FLOOR: &[&str] = &["pr.merge", "pr.comment", "pr.review", "task.d
 
 /// Capabilities no default grant holds unless the user names them in
 /// `[managers] worker_default` or `manager_default`: given by name only.
-pub const NAMED_ONLY: &[&str] = &["assistant.interrupt", "issue.create"];
+pub const NAMED_ONLY: &[&str] = &["assistant.interrupt", "issue.create", "plete.read"];
 
 /// Capabilities the assistant holds without `[assistant] allow` listing
 /// them, unless `[assistant] deny` does.

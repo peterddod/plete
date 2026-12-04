@@ -40,13 +40,14 @@ fn shown(app: &App, caller: &Caller, reference: &str) -> Result<String> {
 }
 
 /// Whether `caller` reaches `task_id`: the user and the assistant, all of
-/// them; a task with a parent, itself and the tasks below it.
+/// them; a task with a parent, itself and the tasks below it, or all of
+/// them with `plete.read`.
 fn reaches(app: &App, caller: &Caller, task_id: &str) -> Result<bool> {
     match caller {
         Caller::User | Caller::Root => Ok(true),
-        Caller::Node(node) => {
-            Ok(task_id == node.id || app.db.is_strict_descendant(task_id, &node.id)?)
-        }
+        Caller::Node(node) => Ok(task_id == node.id
+            || app.db.is_strict_descendant(task_id, &node.id)?
+            || permissions::reads_all(app, caller)?),
         Caller::Review(_) => Ok(false),
     }
 }
@@ -108,7 +109,8 @@ fn message(app: &App, caller: &Caller, id: i64) -> Result<Option<String>> {
         {
             let text = match caller {
                 Caller::User => printable_text(&found.message),
-                _ => found.message,
+                // What others wrote is data to an agent, as a report is.
+                _ => crate::manager::fence::fence_message(&found.from, &found.message),
             };
             return Ok(Some(format!(
                 "m{} {} from {} {}\n{}\n",
@@ -235,6 +237,28 @@ mod tests {
         let sib = as_node(&app, "sib");
         assert!(shown(&app, &sib, "r2").is_ok());
         assert!(shown(&app, &sib, "r1").is_err());
+    }
+
+    #[test]
+    fn plete_read_shows_every_report_and_message_to_a_task_with_a_parent() {
+        let (_home, app) = lab();
+        let sib = as_node(&app, "sib");
+        assert!(shown(&app, &sib, "r1").is_err());
+        // The assistant's allow cuts the grant, so both name it.
+        app.db.set_grants("sib", &["plete.read"]).unwrap();
+        let mut app = app;
+        app.config.assistant.allow = vec!["plete.read".into()];
+        // Another subtree's report, and a message in another task's inbox.
+        assert!(shown(&app, &sib, "r1").unwrap().contains("r1 done"));
+        let message = shown(&app, &sib, "m2").unwrap();
+        assert!(message.contains("to the manager"), "{message}");
+        // Another's message comes fenced as untrusted, as a report does.
+        assert!(
+            message.contains("<plete-message from=") && message.contains("untrusted=\"true\""),
+            "{message}"
+        );
+        // Only the task holding it.
+        assert!(shown(&app, &as_node(&app, "m"), "r2").is_err());
     }
 
     #[test]
