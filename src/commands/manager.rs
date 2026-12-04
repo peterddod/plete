@@ -678,7 +678,7 @@ pub fn shown(app: &App, caller: &Caller, task: &TaskRecord) -> Result<Shown> {
         });
     }
     let flags = app.db.task_notify_flags(&task.id)?;
-    let quiet = flags.quiet || flags.notify == Some(false);
+    let quiet = !flags.resolved() && (flags.quiet || flags.notify == Some(false));
     let notify = flags.resolved();
     let notify_note = flags.unusual();
     Ok(Shown {

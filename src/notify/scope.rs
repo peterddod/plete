@@ -273,9 +273,11 @@ fn append_suppressed(home: &Path, event: &Event, reason: &str, now: i64) -> Resu
         let mut cut = kept.join("\n");
         cut.push('\n');
         cut.push_str(&line);
-        let tmp = path.with_extension("jsonl.tmp");
-        std::fs::write(&tmp, cut).context("cut the suppressed log")?;
-        std::fs::rename(&tmp, &path).context("cut the suppressed log")?;
+        // In place, under the lock, so a writer waiting on it is not left
+        // holding a file that was replaced.
+        file.set_len(0).context("cut the suppressed log")?;
+        file.write_all(cut.as_bytes())
+            .context("cut the suppressed log")?;
     }
     Ok(())
 }

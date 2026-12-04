@@ -863,14 +863,14 @@ pub fn send(app: &App, name: &str, message: &str, interrupt: bool) -> Result<()>
         );
     }
     let (message, from) = from_sender(app, &permissions::caller(app)?, message)?;
+    let dir = tasks::task_dir(app, &task);
+    let agent = messages::TmuxAgent::new(app, &task);
+    let delivered = messages::deliver(&dir, &agent, &message, from, None)?;
     // The user, at their terminal, taking an interest: it notifies from now
     // on, unless they said not.
     if from == Sender::User {
         app.db.default_task_notify_on(&task.id)?;
     }
-    let dir = tasks::task_dir(app, &task);
-    let agent = messages::TmuxAgent::new(app, &task);
-    let delivered = messages::deliver(&dir, &agent, &message, from, None)?;
     let _ = app.db.touch_task(&task.id, now_secs());
     match delivered {
         Delivered::Typed => eprintln!("plete: sent to {}'s agent", called),

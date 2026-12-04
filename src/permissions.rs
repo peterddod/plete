@@ -1295,6 +1295,13 @@ pub fn denied_commands(branches: &[String], force_push: bool) -> Vec<String> {
         .map(|d| d.to_string())
         .collect();
     for branch in branches {
+        // With force pushes allowed, `+main` is still a push to main.
+        if force_push {
+            let plus = format!("git push * +{branch}");
+            if !deny.contains(&plus) {
+                deny.push(plus);
+            }
+        }
         for pattern in [
             format!("git push * {branch}"),
             format!("git push * *:{branch}"),
@@ -3830,7 +3837,16 @@ mod tests {
             .into_iter()
             .filter(|d| !FORCE_DENY.contains(&d.as_str()))
             .collect();
-        assert_eq!(deny, rest);
+        let plus: Vec<String> = main_master()
+            .iter()
+            .map(|b| format!("git push * +{b}"))
+            .collect();
+        let without_plus: Vec<String> =
+            deny.iter().filter(|d| !plus.contains(d)).cloned().collect();
+        assert_eq!(without_plus, rest);
+        for p in &plus {
+            assert!(deny.contains(p), "{p}");
+        }
         for kept in [
             "git push --mirror",
             "git push * --mirror",
