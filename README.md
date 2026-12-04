@@ -2131,6 +2131,102 @@ into tasks.
 | `plete cd` | `plete exec` (subshell) or `plete cd` via init-shell |
 | `plete cd --print` | `plete path` |
 
+## What's new in v0.22
+
+Less friction: plete now tells you less, and asks you less. Notifications look
+the same everywhere and only push what needs you; the permission defaults let
+agents get on with routine work.
+
+### Notifications
+
+- **Emoji-led notifications.** One style table gives every kind an emoji and a
+  short title (`❓ question from fix-login`, `✅ fix-login done`, `🚧 fix-login
+  blocked`, `🔴 CI failing on #7`), rendered the same on Slack, ntfy and
+  desktop, with one line of detail and a link. `[notify.emoji]` overrides an
+  emoji per kind; `""` shows none. The kind's emoji is also in
+  `PLETE_NOTIFY_EMOJI` for `[notify] command`.
+- **Per-task `notify`.** `plete task new --notify` and `plete task notify
+  <task> on|off` decide whether a task's questions, blocks, sign-offs,
+  permission prompts and done tell you. On by default for a task you start at
+  your own terminal, and turned on when you type into or `plete task send` to a
+  task there (unless you set it off). A task directly under the assistant no
+  longer tells you merely for being there.
+- **GitHub events are quiet by default.** An event no `[[assistant.rules]]`
+  rule matches goes to the assistant, not to you. `action = "notify"` on a rule
+  pushes it; the new `action = "ignore"` drops it. Stuck CI on a PR a task owns
+  still tells you.
+- **A review tells you when it is ready or has failed**, not when it starts.
+- **Nothing is lost.** What was not pushed is logged to
+  `$PLETE_HOME/run/notify/suppressed.jsonl` and listed once by `plete brief`
+  under "not pushed to the user", with the reason and link.
+- **`plete report question --signoff`** is a new report kind for work that
+  needs your sign-off.
+
+### Permissions
+
+- **Force pushes are allowed by default**, to an agent's own branch. New
+  `[permissions] force_push` (default `true`); `false` denies them under
+  `guards`. A force push to a default branch is always denied.
+- **`[permissions] push` defaults to `"branches"`**: work tasks push branches
+  without a prompt (never default branches).
+- **`classifier_context` defaults to `true`.**
+- **Pre-approved plete commands.** A work task with a parent has the plete
+  commands of every capability it holds pre-approved, not only with
+  `task.create`. The capability gate still decides.
+- **More read-only `gh`:** `gh pr list`, `gh pr status`, `gh issue view`,
+  `gh issue list`, `gh repo view` (`gh api` is not).
+- **More default-on assistant capabilities:** `task.create`, `task.send`,
+  `task.archive`, `worktree.add`, `review.start`, `project.read`, `repo.clone`
+  (`issue.create` was already). `pr.merge`, `task.delete`, `project.delete`,
+  `shell.install`, `watch.install`, `repo.import`, `pr.review`, `pr.comment`
+  stay opt-in.
+
+### Config keys and deprecations
+
+| Key | Change |
+|---|---|
+| `[notify.emoji]` `<kind>` | new: `question`, `signoff`, `done`, `blocked`, `stuck`, `review`, `ci`, `mention`, `release`, `budget`, `other`; `""` none. An unknown kind is a config error |
+| `[[assistant.rules]]` / `[[notify.rules]]` `action = "ignore"` | new |
+| `[permissions] force_push` | new, default `true` |
+| `[permissions] push` | default now `"branches"` (was `"ask"`) |
+| `[permissions] classifier_context` | default now `true` (was `false`) |
+| `PLETE_NOTIFY_EMOJI` | new, in the environment of `[notify] command` |
+| `plete task new --notify`, `plete task notify` | new |
+| `plete report question --signoff` | new |
+
+No key is deprecated in v0.22. The v0.17 deprecations (`plete manager ...`,
+`[managers]`, `[permissions.manager]`, `[models] manager`, `manager.*`
+capabilities) are still read and still print their deprecation line.
+
+No dependency updates were merged since v0.21.
+
+### Changed defaults, and how to get the old behaviour back
+
+Explicit config always wins, so a key you already set is unaffected.
+
+| You get now | To restore v0.21 |
+|---|---|
+| GitHub events go to the assistant, not to you | add `[[assistant.rules]]` with `action = "notify"` for the events you want pushed |
+| A task tells you only when its `notify` is on | `plete task notify <task> on`, or `--notify` at creation |
+| Force pushes allowed on an agent's own branch | `[permissions] force_push = false` (with `guards = true`) |
+| Pushes to branches without a prompt | `[permissions] push = "ask"` |
+| Classifier context on | `[permissions] classifier_context = false` |
+| Assistant holds `task.create`, `task.send`, `task.archive`, `worktree.add`, `review.start`, `project.read`, `repo.clone` | list the ones to take away in `[assistant] deny` |
+
+**Upgrading to v0.22.0:** the index moves from **schema v21 to v22** the first
+time any v0.22 command opens it (v22 adds a per-task `notify` column, empty:
+not decided, so by who started the task). plete first copies the index to
+`$PLETE_HOME/backups/index-v21-<unix time>.db`. **Builds older than v0.22
+refuse the index afterwards**, so upgrade every plete you run at once, the one
+`plete watch` runs included.
+
+After upgrading:
+
+1. **`brew upgrade plete`** (`sudo apt upgrade plete` on Debian and Ubuntu).
+2. **Restart agents** with `plete task restart <slug>`, the assistant
+   included, so they get the new skills and settings.
+3. **Check the changed defaults above** and restore any you do not want.
+
 ## What's new in v0.21
 
 Standing agents: a long-running task with no repo can now be sent watch events
