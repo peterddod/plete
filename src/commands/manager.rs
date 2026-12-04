@@ -518,8 +518,7 @@ pub fn show(app: &App, name: &str, json: bool) -> Result<()> {
         exact: false,
     };
     let caller = permissions::caller(app)?;
-    let task = permissions::resolve_read(app, &caller, &target)?;
-    permissions::read_scope(app, &caller, Verb::ManagerShow, &task)?;
+    let task = permissions::target_of(app, &caller, Verb::ManagerShow, &target)?;
     refresh_issue(app, &task);
     let shown = shown(app, &caller, &task)?;
     if json {

@@ -1729,11 +1729,20 @@ pub fn resolve_target(app: &App, target: &Target) -> Result<(Caller, TaskRecord)
 /// found and checked it: by [`resolve_target`], then [`in_scope`].
 pub fn scoped_target(app: &App, verb: Verb, target: Target) -> Result<TaskRecord> {
     let caller = caller(app)?;
+    let task = target_of(app, &caller, verb, &target)?;
+    Ok(task)
+}
+
+/// The task `target` names for `caller` to run `verb` on, found and checked:
+/// a read verb ([`Verb::is_read`]) as a caller that [`reads_all`] may, any
+/// other as [`resolve`] and [`in_scope`] have it. What `plete task last` and
+/// `show` run.
+pub fn target_of(app: &App, caller: &Caller, verb: Verb, target: &Target) -> Result<TaskRecord> {
     let task = match verb.is_read() {
-        true => resolve_read(app, &caller, &target)?,
-        false => resolve(app, &caller, &target)?,
+        true => resolve_read(app, caller, target)?,
+        false => resolve(app, caller, target)?,
     };
-    read_scope(app, &caller, verb, &task)?;
+    read_scope(app, caller, verb, &task)?;
     Ok(task)
 }
 
@@ -3136,6 +3145,22 @@ mod tests {
                 }
             }
         }
+        // `task last` and `task show` find their task by `target_of`, which
+        // is what the commands call: a holder reads another subtree's, and
+        // the same task is refused to one without it.
+        for verb in [Verb::TaskLast, Verb::ManagerShow, Verb::TaskPrs] {
+            let key = Target::Key {
+                key: "fix-b".into(),
+                exact: false,
+            };
+            assert_eq!(target_of(&app, &m, verb, &key).unwrap().slug, "fix-b");
+            assert!(target_of(&app, &Caller::Node(row("wk")), verb, &key).is_err());
+        }
+        let writes = Target::Key {
+            key: "fix-b".into(),
+            exact: false,
+        };
+        assert!(target_of(&app, &m, Verb::TaskSend, &writes).is_err());
         // Its own subtree is as before.
         run_as(&app, &m, &["task", "send", "wk", "hi"], false).unwrap();
         // Cut by an ancestor: reads refused again.
