@@ -7243,6 +7243,12 @@ fn notify_config_decides_what_is_sent() {
         notes_once(&notifier, |n| n.len() >= 3),
         ["a||", "b||", "plete: 1 more notification|🔔 c|"]
     );
+    // What the rule dropped is kept for `plete brief`, with why.
+    let kept = std::fs::read_to_string(lab.home().join("run/notify/suppressed.jsonl")).unwrap();
+    assert!(
+        kept.contains("dropped by a [[notify.rules]] rule"),
+        "{kept}"
+    );
 
     // The `command` backend, beside `desktop` (here the stub too).
     let other = TempDir::new().unwrap();

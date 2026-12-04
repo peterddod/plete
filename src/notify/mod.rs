@@ -524,6 +524,13 @@ pub fn drain(home: &Path, tokens: &dyn Tokens, as_sender: bool) -> Result<Draine
         let mut ready: Vec<Event> = state.unfold(&config, now).into_iter().collect();
         let mut waiting = Vec::new();
         for mut event in events {
+            // The user's own rule: dropped, and kept for the brief.
+            if event.only.is_empty()
+                && route::rule_action(&config.rules, &event) == Some(config::NotifyAction::Ignore)
+            {
+                scope::suppress_in(home, &event, "dropped by a [[notify.rules]] rule");
+                continue;
+            }
             match event.only.is_empty() {
                 true => ready.extend(state.admit(&config, event, now)),
                 // Only ever put back for a token backend: `only` naming

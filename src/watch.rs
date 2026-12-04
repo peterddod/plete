@@ -1293,7 +1293,7 @@ pub fn dispatch(app: &App, rules: &[Rule], events: &[Event]) -> Vec<Sent> {
         };
         match scope::watch_wanted(routed) {
             d if d.push => notified.push(event),
-            d => scope::suppress(app, &github_notification(event), d.reason),
+            d => scope::tell(app, d, github_notification(event)),
         }
     }
     notify_events(app, &notified);

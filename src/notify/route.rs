@@ -110,12 +110,17 @@ impl State {
     }
 }
 
-/// What the first rule matching `event` says; none matching, notify.
-fn decide(rules: &[NotifyRule], event: &Event) -> NotifyAction {
+/// What the first rule matching `event` says, if one does.
+pub(super) fn rule_action(rules: &[NotifyRule], event: &Event) -> Option<NotifyAction> {
     rules
         .iter()
         .find(|rule| matches(rule, event))
-        .map_or(NotifyAction::Notify, |rule| rule.action)
+        .map(|rule| rule.action)
+}
+
+/// [`rule_action`]; none matching, notify.
+fn decide(rules: &[NotifyRule], event: &Event) -> NotifyAction {
+    rule_action(rules, event).unwrap_or(NotifyAction::Notify)
 }
 
 fn matches(rule: &NotifyRule, event: &Event) -> bool {

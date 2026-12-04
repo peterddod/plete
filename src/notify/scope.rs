@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::config::NotifyLevel;
+use crate::config::{NotifyAction, NotifyLevel};
 use crate::context::App;
 use crate::db::reviews::ReviewRecord;
 use crate::db::tasks::TaskRecord;
@@ -196,7 +196,7 @@ pub fn watch_wanted(routed: Routed) -> Decision {
 /// Tell the user of `event` as `decision` says; an event it holds back is
 /// kept for `plete brief`.
 pub fn tell(app: &App, decision: Decision, event: Event) {
-    match decision.push {
+    match decision.push || forced(app, &event) {
         true => super::event(app, event),
         false => suppress(app, &event, decision.reason),
     }
@@ -224,7 +224,12 @@ const SUPPRESSED_KEEP: usize = 500;
 /// Keep `event`, which was not pushed, for `plete brief`. Best effort: a
 /// failure is a word on stderr, not an error.
 pub fn suppress(app: &App, event: &Event, reason: &str) {
-    if let Err(e) = append_suppressed(&app.home, event, reason, now_secs()) {
+    suppress_in(&app.home, event, reason)
+}
+
+/// [`suppress`], for a caller with only plete's home.
+pub fn suppress_in(home: &Path, event: &Event, reason: &str) {
+    if let Err(e) = append_suppressed(home, event, reason, now_secs()) {
         eprintln!("plete: warning: could not keep a held-back notification for the brief: {e:#}");
     }
 }
@@ -328,13 +333,19 @@ pub fn event_for(app: &App, origin: &Origin, raise: Raise) -> Option<Event> {
         pr: origin.pr.clone(),
         ..Event::default()
     };
-    match decision.push {
+    match decision.push || forced(app, &event) {
         true => Some(event),
         false => {
             suppress(app, &event, decision.reason);
             None
         }
     }
+}
+
+/// Whether a `[[notify.rules]]` rule of the user's says `action = "notify"`
+/// for `event`: it wins over the scope's holding it back.
+fn forced(app: &App, event: &Event) -> bool {
+    super::route::rule_action(&app.config.notify.rules, event) == Some(NotifyAction::Notify)
 }
 
 /// Tell the user of `raise` from `origin`, as [`event_for`] decides.

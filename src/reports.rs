@@ -2345,6 +2345,30 @@ mod tests {
     }
 
     #[test]
+    fn a_notify_rule_forces_what_the_scope_holds_back_and_it_is_kept_otherwise() {
+        let (_dir, mut app, w) = lab();
+        let held = |app: &App| crate::notify::scope::suppressed_since(&app.home, 0);
+        let _ = send(&app, &w, ReportKind::Done, "one", false, false).unwrap();
+        assert!(told(&app).is_empty());
+        let reasons: Vec<_> = held(&app).into_iter().map(|s| s.reason).collect();
+        assert_eq!(reasons, ["the done of a task whose notify is off"]);
+
+        app.config.notify = toml::from_str(
+            "[[rules]]\nkind = [\"done\"]\naction = \"notify\"\n\
+             [[rules]]\nkind = [\"question\"]\naction = \"ignore\"\n",
+        )
+        .unwrap();
+        let _ = send(&app, &w, ReportKind::Done, "two", false, false).unwrap();
+        let kinds: Vec<String> = told(&app).into_iter().map(|t| t.1).collect();
+        assert_eq!(kinds, ["done"]);
+        // Not held back by the scope, so not in the log again.
+        assert_eq!(held(&app).len(), 1);
+        // An `ignore` is the sender's to drop, and still pushes from here.
+        let _ = send(&app, &w, ReportKind::Question, "q?", false, false).unwrap();
+        assert_eq!(held(&app).len(), 2);
+    }
+
+    #[test]
     fn deeper_down_only_what_the_user_started_tells() {
         let (_dir, mut app) = ask_lab();
         let ww = app.db.get_task("ww").unwrap().unwrap();
