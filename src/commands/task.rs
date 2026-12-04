@@ -605,8 +605,11 @@ pub(crate) fn with_profile(
 /// `--for-user`; anyone else is recorded by its task's id.
 pub(super) fn notify_flags(app: &App, caller: &Caller, d: &Delegation) -> Result<NotifyFlags> {
     let user = *caller == Caller::User && permissions::at_terminal(app)?;
-    if (d.for_user || d.quiet) && !(user || *caller == Caller::Root) {
-        bail!("--for-user and --quiet are for the user, at their own terminal, and the assistant");
+    if (d.for_user || d.quiet || d.notify) && !(user || *caller == Caller::Root) {
+        bail!("--for-user, --notify and --quiet are for the user, at their own terminal, and the assistant");
+    }
+    if d.notify && d.quiet {
+        bail!("--notify and --quiet say opposite things");
     }
     let started_by = match caller {
         _ if user || d.for_user => Some(STARTED_BY_USER.to_string()),
@@ -615,9 +618,16 @@ pub(super) fn notify_flags(app: &App, caller: &Caller, d: &Delegation) -> Result
         // A top-level task's agent.
         Caller::User | Caller::Review(_) => identity::identify(app)?.task.map(|t| t.id),
     };
+    // `--for-user` implies `--notify`; `--quiet` is notify off.
+    let notify = match (d.quiet, d.notify || d.for_user) {
+        (true, _) => Some(false),
+        (false, true) => Some(true),
+        (false, false) => None,
+    };
     Ok(NotifyFlags {
         started_by,
         quiet: d.quiet,
+        notify,
     })
 }
 
@@ -628,6 +638,8 @@ pub(super) fn set_notify_flags(app: &App, id: &str, flags: &NotifyFlags) -> Resu
     }
     if flags.quiet {
         app.db.set_task_quiet(id, true)?;
+    } else if flags.notify.is_some() {
+        app.db.set_task_notify(id, flags.notify)?;
     }
     Ok(())
 }
@@ -703,6 +715,46 @@ pub fn quiet(app: &App, name: &str, on: bool) -> Result<()> {
             task.slug
         ),
         false => eprintln!("plete: task {} notifies you again", task.slug),
+    }
+    Ok(())
+}
+
+/// `plete task notify`: whether task `name`'s done and questions notify the
+/// user. Who may is as for [`quiet`]: a task's notifying is the user's word.
+pub fn notify(app: &App, name: &str, on: bool) -> Result<()> {
+    let caller = permissions::caller(app)?;
+    let allowed = match &caller {
+        Caller::Root => true,
+        Caller::User => permissions::at_terminal(app)?,
+        Caller::Node(_) | Caller::Review(_) => false,
+    };
+    if !allowed {
+        bail!(
+            "only the user, at their own terminal, or the assistant sets whether a task notifies"
+        );
+    }
+    let task = permissions::resolve(
+        app,
+        &caller,
+        &Target::Key {
+            key: name.to_string(),
+            exact: false,
+        },
+    )?;
+    if task.kind == TaskKind::Assistant {
+        bail!("the assistant is not set to notify; its tasks are");
+    }
+    app.db.set_task_notify(&task.id, Some(on))?;
+    match on {
+        true => eprintln!(
+            "plete: task {} notifies you of its done and questions",
+            task.slug
+        ),
+        false => eprintln!(
+            "plete: task {} does not notify you of its done and questions; what is \
+             escalated or stuck still does",
+            task.slug
+        ),
     }
     Ok(())
 }
@@ -874,6 +926,11 @@ pub fn send(app: &App, name: &str, message: &str, interrupt: bool) -> Result<()>
         );
     }
     let (message, from) = from_sender(app, &permissions::caller(app)?, message)?;
+    // The user, at their terminal, taking an interest: it notifies from now
+    // on, unless they said not.
+    if from == Sender::User {
+        app.db.default_task_notify_on(&task.id)?;
+    }
     let dir = tasks::task_dir(app, &task);
     let agent = messages::TmuxAgent::new(app, &task);
     let delivered = messages::deliver(&dir, &agent, &message, from, None)?;
@@ -1480,8 +1537,10 @@ pub fn ls(app: &App, archived: bool) -> Result<()> {
             crate::db::tasks::Role::Planner => " (planner)".to_string(),
             _ => String::new(),
         };
-        if app.db.task_notify_flags(&task.id)?.quiet {
-            kind.push_str(" (quiet)");
+        match app.db.task_notify_flags(&task.id)?.unusual() {
+            Some(true) => kind.push_str(" (notify on)"),
+            Some(false) => kind.push_str(" (notify off)"),
+            None => {}
         }
         if app.db.warming_up(&task.id)? {
             kind.push_str(" (warming up)");

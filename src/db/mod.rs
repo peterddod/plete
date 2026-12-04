@@ -661,6 +661,12 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE tasks ADD COLUMN last_wake_at INTEGER;
     ALTER TABLE task_sessions ADD COLUMN turns INTEGER NOT NULL DEFAULT 0;
     ",
+    // v22: whether a task's own events tell the user (`plete task notify`).
+    // NULL: not decided, so by who started it. Additive only; a rebuild of
+    // `tasks` must copy it.
+    "
+    ALTER TABLE tasks ADD COLUMN notify INTEGER CHECK (notify IS NULL OR notify IN (0, 1));
+    ",
 ];
 
 /// A repository in the index. Its trunk is in the store, except for one
@@ -2151,13 +2157,41 @@ mod tests {
         assert!(name.starts_with(&format!("index-v{before}-")), "{name}");
         // The backup is the index as it was; the rows it had are as they were.
         assert_eq!(dump(&backups[0]), old_rows);
-        // Later migrations add empty columns to `tasks` (`wake_secs`,
-        // `last_wake_at`); what was there is as it was.
-        let now: Vec<String> = dump(&path)
-            .iter()
-            .map(|r| r.strip_suffix("|Null|Null").unwrap_or(r).to_string())
-            .collect();
-        assert_eq!(now, old_rows);
+        // Later migrations only add columns after them (`wake_secs`, `notify`…).
+        let new_rows = dump(&path);
+        assert_eq!(new_rows.len(), old_rows.len());
+        for (new, old) in new_rows.iter().zip(&old_rows) {
+            assert!(new.starts_with(old.as_str()), "{new} vs {old}");
+        }
+    }
+
+    #[test]
+    fn an_index_before_the_notify_migration_gains_the_column_unset() {
+        const NOTIFY: usize = 22;
+        assert_eq!(MIGRATIONS.len(), NOTIFY);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(BASELINE).unwrap();
+            for sql in &MIGRATIONS[..NOTIFY - 1] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.execute_batch(&format!(
+                "PRAGMA user_version = {};
+                 INSERT INTO tasks (id, slug, name, created_at, last_activity, started_by, quiet)
+                     VALUES ('t', 't', 't', 1, 1, 'user', 1);",
+                NOTIFY - 1
+            ))
+            .unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), NOTIFY as i64);
+        let flags = db.task_notify_flags("t").unwrap();
+        assert_eq!(flags.notify, None);
+        assert!(flags.quiet);
+        // Not decided, quiet from before: off, whoever started it.
+        assert!(!flags.resolved());
     }
 
     #[test]

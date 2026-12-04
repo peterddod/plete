@@ -621,7 +621,7 @@ pub enum EventKind {
 }
 
 /// What a rule does with the events it matches: `action = "assistant"`,
-/// `"task"`, `"review"`, `"notify"`, `"task:<slug>"` or `"manager:<slug>"`
+/// `"task"`, `"review"`, `"notify"`, `"ignore"`, `"task:<slug>"` or `"manager:<slug>"`
 /// (the same as `task:<slug>`) in config.toml; `{ task = "<slug>" }` and
 /// `{ manager = "<slug>" }` are read too.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -636,8 +636,12 @@ pub enum RuleAction {
     /// opening nothing, and tell the user how to open it. Any other event
     /// is notified, as is a request that is not the user's to review.
     Review,
-    /// A desktop notification, nothing more.
+    /// A notification to the user, nothing more: the one way a raw GitHub
+    /// event tells them.
     Notify,
+    /// Drop it. It is kept in the log of what was not pushed, for `plete
+    /// brief`.
+    Ignore,
     /// Hand it to the task with this slug, which acts within its own grant
     /// and subtree. The slug is looked up as each event is sent, not when
     /// config.toml is read: with no active task of that slug, the event
@@ -653,6 +657,7 @@ impl RuleAction {
             "task" => return Ok(RuleAction::Task),
             "review" => return Ok(RuleAction::Review),
             "notify" => return Ok(RuleAction::Notify),
+            "ignore" => return Ok(RuleAction::Ignore),
             _ => {}
         }
         let Some((form, slug)) = text
@@ -661,7 +666,7 @@ impl RuleAction {
             .or_else(|| text.strip_prefix("manager:").map(|s| ("manager", s)))
         else {
             bail!(
-                "unknown rule action `{text}`: expected assistant, task, review, notify, task:<slug> or manager:<slug>"
+                "unknown rule action `{text}`: expected assistant, task, review, notify, ignore, task:<slug> or manager:<slug>"
             );
         };
         let slug = slug.trim();
@@ -679,6 +684,7 @@ impl std::fmt::Display for RuleAction {
             RuleAction::Task => f.write_str("task"),
             RuleAction::Review => f.write_str("review"),
             RuleAction::Notify => f.write_str("notify"),
+            RuleAction::Ignore => f.write_str("ignore"),
             RuleAction::Slug(slug) => write!(f, "task:{slug}"),
         }
     }

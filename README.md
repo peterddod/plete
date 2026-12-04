@@ -2801,6 +2801,7 @@ v0.14.0: #105, #107–#129.
 | `[notify] via` | `["desktop"]` | `desktop`, `command`, `slack`, `ntfy`; `[]` none |
 | `[notify] command` | | for `via = ["command"]` |
 | `[[notify.rules]]` kind, level, task, action | | first match decides |
+| `[[assistant.rules]]` `action` | `assistant` when none matches | `assistant`, `task`, `review`, `notify`, `ignore`, `task:<slug>` |
 | `[notify.emoji]` `<kind>` | per kind | `question`, `signoff`, `done`, `blocked`, `stuck`, `review`, `ci`, `mention`, `release`, `budget`, `other`; `""` none |
 | `[notify] max_per_hour` | 6 | 0 never folds |
 | `[notify] events` | `true` | plete's own question/block/stuck notifications |
@@ -3830,6 +3831,29 @@ detail in the message; ntfy's body is the line and the link. A key in
 - `slack`: a direct message from your own Slack app (below).
 - `ntfy`: a push to an [ntfy](https://ntfy.sh) topic, for the ntfy app on
   your phone or desktop (below).
+
+**Who is told.** plete pushes only what needs you:
+
+- A task's question, blocked, sign-off (`plete report question --signoff`),
+  permission prompt and done tell you when the task's `notify` is on: set with
+  `plete task new --notify` or `plete task notify <task> on|off` (`--quiet`
+  and `plete task quiet` still mean off; `--for-user` implies on). It is on by
+  default for a task you started at your own terminal, and turns on when you
+  type into a task or `plete task send` to it at your terminal, unless you set
+  it off. A task directly under the assistant no longer tells you for being
+  there.
+- An ask escalated to you, and anything stuck, always tell you.
+- A review tells you when it is ready or has failed, not when it starts or
+  queues. (plete has no risk or auto-approve signal for reviews yet.)
+- GitHub events never tell you by default, as GitHub does: with no matching
+  `[[assistant.rules]]` rule they go to the assistant, kept for `plete brief`.
+  `action = "notify"` on a rule pushes them; `action = "ignore"` drops them.
+  Stuck CI on a PR a task owns still tells you.
+- `[[notify.rules]]` with `action = "notify"` push what the above would hold
+  back; `action = "ignore"` drops what it would push.
+- Whatever was not pushed is appended to `$PLETE_HOME/run/notify/suppressed.jsonl`
+  and `plete brief` lists it once under "not pushed to the user", with the
+  reason and link.
 
 #### Slack
 

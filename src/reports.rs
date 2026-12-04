@@ -203,6 +203,18 @@ fn send_from(
     Ok((id, delivered))
 }
 
+/// What a sign-off request's body starts with: it is stored as a question,
+/// and told to the user as a `signoff`.
+pub const SIGNOFF_TAG: &str = "[sign-off] ";
+
+/// The notification kind of a report of `kind` with `body`.
+fn notify_kind(kind: ReportKind, body: &str) -> &'static str {
+    match kind == ReportKind::Question && body.starts_with(SIGNOFF_TAG) {
+        true => "signoff",
+        false => kind.as_str(),
+    }
+}
+
 /// What the user may be told of report `id` from `src`: its asks and its
 /// done, as [`scope`] decides.
 fn report_raise(src: &Source, id: i64, kind: ReportKind, body: &str) -> Option<Raise> {
@@ -214,7 +226,7 @@ fn report_raise(src: &Source, id: i64, kind: ReportKind, body: &str) -> Option<R
     };
     Some(Raise {
         raised,
-        kind: kind.as_str(),
+        kind: notify_kind(kind, body),
         reference: Some(format!("r{id}")),
         title: format!("plete: {} {what} (#{id})", src.label),
         subtitle: Some(src.path.clone()),
@@ -456,7 +468,7 @@ fn escalate_with(
         if wanted {
             notifier(Event {
                 why: Why::NeedsUser,
-                kind: row.kind.as_str().into(),
+                kind: notify_kind(row.kind, &row.body).into(),
                 level: Some(asker.level(app)),
                 task: Some(asker.slug().to_string()),
                 // Not `r<id>`, which its reaching the assistant may have
@@ -521,7 +533,7 @@ fn tell_reached(
 ) {
     let raise = Raise {
         raised: Raised::Escalated,
-        kind: row.kind.as_str(),
+        kind: notify_kind(row.kind, &row.body),
         reference: Some(format!("r{}", row.id)),
         title: format!(
             "plete: {asker} {} (#{}), {how}",
@@ -1582,6 +1594,8 @@ mod tests {
     #[test]
     fn plete_brief_prints_what_was_kept_and_the_asks_held_then_moves_the_cursor() {
         let (_dir, app, w) = lab();
+        // Told to the user, so nothing is held back for the brief's other section.
+        app.db.set_task_notify("w", Some(true)).unwrap();
         let root = assistant::ensure(&app).unwrap();
         let home = tasks::task_dir(&app, &root);
         let brief =
@@ -2296,10 +2310,16 @@ mod tests {
     }
 
     #[test]
-    fn a_task_under_the_assistant_tells_the_user_its_asks_and_done() {
+    fn a_task_under_the_assistant_tells_the_user_its_asks_and_done_once_notify_is_on() {
         let (_dir, app, w) = lab();
         let _ = send(&app, &w, ReportKind::Progress, "half way", false, false).unwrap();
         assert!(told(&app).is_empty(), "progress tells nobody");
+        // Being directly under the assistant is no reason to tell: notify is.
+        let _ = send(&app, &w, ReportKind::Question, "first?", false, false).unwrap();
+        let _ = send(&app, &w, ReportKind::Done, "early", false, false).unwrap();
+        assert!(told(&app).is_empty(), "notify is not on");
+        clear_told(&app);
+        app.db.set_task_notify("w", Some(true)).unwrap();
         let (q, _) = send(&app, &w, ReportKind::Question, "which DB?", false, false).unwrap();
         let (b, _) = send(&app, &w, ReportKind::Blocked, "no key", false, false).unwrap();
         let (d, _) = send(&app, &w, ReportKind::Done, "PR #7", false, false).unwrap();
@@ -2336,6 +2356,48 @@ mod tests {
         let _ = send(&app, &w, ReportKind::Question, "again?", false, false).unwrap();
         let _ = send(&app, &w, ReportKind::Done, "PR #8", false, false).unwrap();
         assert!(told(&app).is_empty());
+    }
+
+    #[test]
+    fn a_signoff_is_a_question_told_as_signoff_by_the_question_rules() {
+        let (_dir, app, w) = lab();
+        let ask = |body: &str| send(&app, &w, ReportKind::Question, body, false, false).unwrap();
+        // Notify off: held back, as a question is.
+        let _ = ask(&format!("{SIGNOFF_TAG}ship v2?"));
+        assert!(told(&app).is_empty());
+        app.db.set_task_notify("w", Some(true)).unwrap();
+        let (id, _) = ask(&format!("{SIGNOFF_TAG}ship v3?"));
+        let _ = ask("which DB?");
+        let kinds: Vec<String> = told(&app).into_iter().map(|t| t.1).collect();
+        assert_eq!(kinds, ["signoff", "question"]);
+        assert_eq!(
+            app.db.get_report(id).unwrap().unwrap().kind,
+            ReportKind::Question
+        );
+    }
+
+    #[test]
+    fn a_notify_rule_forces_what_the_scope_holds_back_and_it_is_kept_otherwise() {
+        let (_dir, mut app, w) = lab();
+        let held = |app: &App| crate::notify::scope::suppressed_since(&app.home, 0);
+        let _ = send(&app, &w, ReportKind::Done, "one", false, false).unwrap();
+        assert!(told(&app).is_empty());
+        let reasons: Vec<_> = held(&app).into_iter().map(|s| s.reason).collect();
+        assert_eq!(reasons, ["the done of a task whose notify is off"]);
+
+        app.config.notify = toml::from_str(
+            "[[rules]]\nkind = [\"done\"]\naction = \"notify\"\n\
+             [[rules]]\nkind = [\"question\"]\naction = \"ignore\"\n",
+        )
+        .unwrap();
+        let _ = send(&app, &w, ReportKind::Done, "two", false, false).unwrap();
+        let kinds: Vec<String> = told(&app).into_iter().map(|t| t.1).collect();
+        assert_eq!(kinds, ["done"]);
+        // Not held back by the scope, so not in the log again.
+        assert_eq!(held(&app).len(), 1);
+        // An `ignore` is the sender's to drop, and still pushes from here.
+        let _ = send(&app, &w, ReportKind::Question, "q?", false, false).unwrap();
+        assert_eq!(held(&app).len(), 2);
     }
 
     #[test]
@@ -2377,12 +2439,12 @@ mod tests {
             Origin::review(&app, &r).unwrap()
         };
         let by_root = review(Some(&root.id));
-        assert!(by_root.top_level && !by_root.user_started);
+        assert!(!by_root.notify);
         assert_eq!(by_root.level, Some(NotifyLevel::Review));
         let by_user = review(None);
-        assert!(!by_user.top_level && by_user.user_started);
+        assert!(by_user.notify);
         let by_manager = review(Some("sub"));
-        assert!(!by_manager.top_level && !by_manager.user_started);
+        assert!(!by_manager.notify);
         assert!(!scope::wanted(&by_manager, Raised::Done));
         assert!(scope::wanted(&by_manager, Raised::Stuck));
     }
@@ -2421,6 +2483,7 @@ mod tests {
     fn a_wait_on_the_user_under_the_assistant_tells_them_off_the_push_path() {
         let (_dir, mut app) = ask_lab();
         let api = app.db.get_task("api").unwrap().unwrap();
+        app.db.set_task_notify("api", Some(true)).unwrap();
         let body = "waiting on a prompt only the user can answer";
         let (id, delivered) = auto_status(&app, &api, StatusEvent::Waiting, body, 5, 0)
             .unwrap()

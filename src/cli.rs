@@ -408,6 +408,10 @@ pub enum ReportCommands {
     Question {
         #[arg(allow_hyphen_values = true)]
         message: String,
+        /// The question is a request for sign-off: it is marked so, and
+        /// notifies as 🙋 "needs your sign-off"
+        #[arg(long)]
+        signoff: bool,
         /// Push it to the assistant now, if this task holds
         /// `assistant.interrupt` and reports to the assistant: posted at
         /// once at an idle prompt, at the end of a running turn. For what
@@ -522,6 +526,16 @@ pub enum TaskCommands {
         /// Let them notify again
         #[arg(long)]
         off: bool,
+    },
+
+    /// Set whether a task's done and questions notify the user (`on`, or
+    /// `off`: what is escalated or stuck still does); only the user or the
+    /// assistant
+    Notify {
+        #[arg(add = ArgValueCandidates::new(task_candidates))]
+        name: String,
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
     },
 
     /// List tasks, most recently active first
@@ -717,8 +731,14 @@ pub struct Delegation {
     /// makes at their own terminal is theirs already
     #[arg(long)]
     pub for_user: bool,
+    /// Its done and questions notify the user (for a task the user started
+    /// this is the default; `--for-user` implies it). Only the user or the
+    /// assistant sets it
+    #[arg(long, conflicts_with = "quiet")]
+    pub notify: bool,
     /// Its done and questions do not notify the user; what is escalated or
-    /// stuck still does. Only the user or the assistant sets it
+    /// stuck still does: the same as `plete task notify <task> off`. Only
+    /// the user or the assistant sets it
     #[arg(long)]
     pub quiet: bool,
     /// Give it `[tasks] default_budget`, cut to what is left, when no

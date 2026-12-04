@@ -476,6 +476,9 @@ fn run(command: Option<Commands>, wake: Option<waiter::WakeEnv>) -> Result<()> {
                 TaskCommands::Adopt { name } => commands::task::adopt(&app, &name)?,
                 TaskCommands::Ls { archived } => commands::task::ls(&app, archived)?,
                 TaskCommands::Quiet { name, off } => commands::task::quiet(&app, &name, !off)?,
+                TaskCommands::Notify { name, state } => {
+                    commands::task::notify(&app, &name, state == "on")?
+                }
                 TaskCommands::Open { name } => commands::task::open(&app, &name)?,
                 TaskCommands::Archive {
                     name,

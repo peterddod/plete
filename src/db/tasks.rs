@@ -426,13 +426,33 @@ pub struct NotifyFlags {
     /// [`STARTED_BY_USER`], the id of the task that made it, or `None` for
     /// one made before plete kept it.
     pub started_by: Option<String>,
-    /// Its done and questions do not notify (`plete task quiet`).
+    /// Its done and questions do not notify: `plete task quiet`, from
+    /// before `notify`.
     pub quiet: bool,
+    /// Set by `plete task notify` or `--notify`, or by the user typing into
+    /// the task; `None` while nothing has decided.
+    pub notify: Option<bool>,
 }
 
 impl NotifyFlags {
     pub fn user_started(&self) -> bool {
         self.started_by.as_deref() == Some(STARTED_BY_USER)
+    }
+
+    /// `Some(on)` when the task's state differs from what its starter
+    /// gives, for a listing to say so.
+    pub fn unusual(&self) -> Option<bool> {
+        Some(self.resolved()).filter(|on| *on != self.user_started())
+    }
+
+    /// Whether the task's own events tell the user: what was set; else off
+    /// if it is quiet; else on for a task the user started.
+    pub fn resolved(&self) -> bool {
+        match (self.notify, self.quiet) {
+            (Some(notify), _) => notify,
+            (None, true) => false,
+            (None, false) => self.user_started(),
+        }
     }
 }
 
@@ -1305,16 +1325,41 @@ impl Database {
         Ok(())
     }
 
-    /// Make a task quiet, or not (`plete task quiet`).
+    /// Make a task quiet, or not (`plete task quiet`): notify off, or not
+    /// decided.
     pub fn set_task_quiet(&self, id: &str, quiet: bool) -> Result<()> {
+        let notify = quiet.then_some(false);
         let changed = self.conn().execute(
-            "UPDATE tasks SET quiet = ?2 WHERE id = ?1",
-            params![id, quiet],
+            "UPDATE tasks SET quiet = ?2, notify = ?3 WHERE id = ?1",
+            params![id, quiet, notify],
         )?;
         if changed == 0 {
             bail!("there is no task {id}");
         }
         Ok(())
+    }
+
+    /// Set whether a task's events tell the user, or `None` to leave it to
+    /// who started it (`plete task notify`).
+    pub fn set_task_notify(&self, id: &str, notify: Option<bool>) -> Result<()> {
+        let changed = self.conn().execute(
+            "UPDATE tasks SET notify = ?2 WHERE id = ?1",
+            params![id, notify],
+        )?;
+        if changed == 0 {
+            bail!("there is no task {id}");
+        }
+        Ok(())
+    }
+
+    /// Turn notify on for a task that has none set, as the user's first
+    /// input does; true if it changed.
+    pub fn default_task_notify_on(&self, id: &str) -> Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE tasks SET notify = 1 WHERE id = ?1 AND notify IS NULL AND quiet = 0",
+            params![id],
+        )?;
+        Ok(changed > 0)
     }
 
     /// Who started a task and whether it is quiet; the defaults for one
@@ -1323,12 +1368,13 @@ impl Database {
         Ok(self
             .conn()
             .query_row(
-                "SELECT started_by, quiet FROM tasks WHERE id = ?1",
+                "SELECT started_by, quiet, notify FROM tasks WHERE id = ?1",
                 params![id],
                 |row| {
                     Ok(NotifyFlags {
                         started_by: row.get(0)?,
                         quiet: row.get(1)?,
+                        notify: row.get(2)?,
                     })
                 },
             )
@@ -2656,6 +2702,61 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(&dir.path().join("index.db")).unwrap();
         (dir, db)
+    }
+
+    #[test]
+    fn notify_resolves_from_what_was_set_then_quiet_then_who_started_it() {
+        let flags = |started_by: Option<&str>, quiet: bool, notify: Option<bool>| NotifyFlags {
+            started_by: started_by.map(str::to_string),
+            quiet,
+            notify,
+        };
+        // (started_by, quiet, notify) -> resolved
+        for (by, quiet, notify, want) in [
+            (Some("user"), false, None, true),
+            (Some("t1"), false, None, false),
+            (None, false, None, false),
+            (Some("user"), true, None, false),
+            (Some("t1"), true, None, false),
+            (Some("user"), false, Some(false), false),
+            (Some("t1"), false, Some(true), true),
+            (Some("user"), true, Some(true), true),
+        ] {
+            assert_eq!(
+                flags(by, quiet, notify).resolved(),
+                want,
+                "{by:?} {quiet} {notify:?}"
+            );
+        }
+        assert_eq!(flags(Some("user"), false, None).unusual(), None);
+        assert_eq!(flags(Some("t1"), false, Some(true)).unusual(), Some(true));
+        assert_eq!(
+            flags(Some("user"), false, Some(false)).unusual(),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn notify_round_trips_and_the_first_input_only_fills_an_unset_one() {
+        let (_dir, db) = open();
+        db.insert_task(&task("t", "t", 1)).unwrap();
+        assert_eq!(db.task_notify_flags("t").unwrap().notify, None);
+        for set in [Some(true), Some(false), None] {
+            db.set_task_notify("t", set).unwrap();
+            assert_eq!(db.task_notify_flags("t").unwrap().notify, set);
+        }
+        assert!(db.default_task_notify_on("t").unwrap());
+        assert_eq!(db.task_notify_flags("t").unwrap().notify, Some(true));
+        // Explicit off stays off.
+        db.set_task_notify("t", Some(false)).unwrap();
+        assert!(!db.default_task_notify_on("t").unwrap());
+        assert_eq!(db.task_notify_flags("t").unwrap().notify, Some(false));
+        // A quiet task from before stays quiet.
+        db.set_task_quiet("t", true).unwrap();
+        db.set_task_notify("t", None).unwrap();
+        assert!(!db.default_task_notify_on("t").unwrap());
+        assert!(!db.task_notify_flags("t").unwrap().resolved());
+        assert!(db.set_task_notify("nope", None).is_err());
     }
 
     fn repo(id: &str) -> RepoRecord {

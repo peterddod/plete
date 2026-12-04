@@ -21,6 +21,8 @@ use crate::context::App;
 use crate::db::tasks::TaskReportRecord;
 use crate::manager::fence;
 use crate::messages::{self, Delivered, Delivery};
+use crate::notify::scope::{self, Suppressed};
+use crate::notify::style;
 use crate::permissions::{self, Caller};
 use crate::render::{self, Class, Meta};
 use crate::reports;
@@ -123,6 +125,10 @@ impl Cursors {
         if let Some(at) = self.map.get(key) {
             return *at;
         }
+        // What was held back is numbered on its own: nothing to borrow.
+        if key.starts_with(HELD_PREFIX) {
+            return 0;
+        }
         match key {
             USER_KEY => 0,
             _ => self.sessions().map(|(_, at)| *at).max().unwrap_or(0),
@@ -130,7 +136,9 @@ impl Cursors {
     }
 
     fn sessions(&self) -> impl Iterator<Item = (&String, &i64)> {
-        self.map.iter().filter(|(k, _)| *k != USER_KEY)
+        self.map
+            .iter()
+            .filter(|(k, _)| *k != USER_KEY && !k.starts_with(HELD_PREFIX))
     }
 
     /// Move every session's cursor on to at least `to`.
@@ -296,6 +304,18 @@ pub(crate) fn brief(app: &App, caller: &Caller, key: &str, all: bool) -> Result<
             out.push_str(&fenced(ITEMS_TAG, &lines, user));
         }
     }
+    let held_key = format!("{HELD_PREFIX}{key}");
+    let held = scope::suppressed_since(&app.home, if all { 0 } else { cursors.get(&held_key) });
+    if !held.is_empty() {
+        out.push_str(&format!(
+            "plete: {} not pushed to the user {}:\n",
+            counted(held.len(), "notification"),
+            if all { "kept" } else { "since your last brief" }
+        ));
+        let emoji = app.config.notify.emoji();
+        let lines: String = held.iter().map(|h| held_line(h, emoji, user)).collect();
+        out.push_str(&fenced(HELD_TAG, &lines, user));
+    }
     match asks.len() {
         0 => out.push_str("plete: you hold no open asks\n"),
         n => {
@@ -311,6 +331,9 @@ pub(crate) fn brief(app: &App, caller: &Caller, key: &str, all: bool) -> Result<
         }
     }
     if !all {
+        if let Some(last) = held.last() {
+            cursors.set(&held_key, last.id)?;
+        }
         if let Some(last) = items.last() {
             cursors.set(key, last.id)?;
             // Read by a session plete cannot tell: read for each of them, or
@@ -321,6 +344,27 @@ pub(crate) fn brief(app: &App, caller: &Caller, key: &str, all: bool) -> Result<
         }
     }
     Ok(out)
+}
+
+/// Cursor keys of what was held back are this, then the reader's key.
+const HELD_PREFIX: &str = "held|";
+const HELD_TAG: &str = "plete-brief-held";
+
+/// `- 🔴 CI failing on #7 (task x): why, https://…`.
+fn held_line(h: &Suppressed, emoji: &style::Emoji, user: bool) -> String {
+    let r = style::format(&h.event, emoji);
+    let task = h
+        .event
+        .task
+        .as_deref()
+        .map_or(String::new(), |t| format!(" (task {})", shown(t, user)));
+    format!(
+        "- {}{task}, {}: {}, {}\n",
+        shown(&r.title, user),
+        age_label(h.at),
+        shown(&h.reason, user),
+        shown(&r.link, user)
+    )
 }
 
 /// The tags the assistant gets `plete brief`'s lines in: the start of what

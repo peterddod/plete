@@ -26,7 +26,15 @@ pub fn run(app: &App, what: ReportCommands) -> Result<()> {
         ReportCommands::Blocked { message, interrupt } => {
             send_kind(app, ReportKind::Blocked, &message, interrupt)
         }
-        ReportCommands::Question { message, interrupt } => {
+        ReportCommands::Question {
+            message,
+            signoff,
+            interrupt,
+        } => {
+            let message = match signoff {
+                true => format!("{}{message}", crate::reports::SIGNOFF_TAG),
+                false => message,
+            };
             send_kind(app, ReportKind::Question, &message, interrupt)
         }
         ReportCommands::Answer { id, message } => answer(app, id, &message),
