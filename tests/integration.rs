@@ -7225,7 +7225,7 @@ fn notify_config_decides_what_is_sent() {
         &std::fs::read_to_string(lab.home().join("run/notify/state.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(state["folded"], serde_json::json!(["c"]));
+    assert_eq!(state["folded"], serde_json::json!(["🔔 c"]));
 
     // A rule that ignores it; with the limit lifted, what was folded goes
     // as one.
@@ -7241,7 +7241,7 @@ fn notify_config_decides_what_is_sent() {
     succeeded(&lab.plete_at(&["notify", "e"], &lab.home(), &env));
     assert_eq!(
         notes_once(&notifier, |n| n.len() >= 3),
-        ["a||", "b||", "plete: 1 more notification|c|"]
+        ["a||", "b||", "plete: 1 more notification|🔔 c|"]
     );
 
     // The `command` backend, beside `desktop` (here the stub too).

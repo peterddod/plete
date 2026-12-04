@@ -2133,6 +2133,31 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_notify_emoji_table() {
+        assert!(Config::default().notify.emoji().is_empty());
+        let config: Config =
+            toml::from_str("[notify.emoji]\nquestion = \"🤔\"\ndone = \"\"\n").unwrap();
+        let emoji = config.notify.emoji();
+        assert_eq!(emoji["question"], "🤔");
+        assert_eq!(emoji["done"], "");
+        assert!(crate::notify::check(&config.notify).is_ok());
+        let again: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert_eq!(again.notify.emoji(), emoji);
+        // A key that names no kind is refused, naming it and the valid ones.
+        let bad: Config = toml::from_str("[notify.emoji]\nbogus = \"x\"\n").unwrap();
+        let err = crate::notify::check(&bad.notify).unwrap_err().to_string();
+        assert!(err.contains("bogus") && err.contains("question"), "{err}");
+    }
+
+    #[test]
+    fn loading_a_config_with_an_unknown_emoji_key_fails() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(config_path(home.path()), "[notify.emoji]\nbogus = \"x\"\n").unwrap();
+        let err = format!("{:#}", load_or_create(home.path()).unwrap_err());
+        assert!(err.contains("bogus"), "{err}");
+    }
+
+    #[test]
     fn reads_the_core_event_keys() {
         let notify = Config::default().notify;
         assert!(notify.events());
