@@ -1549,6 +1549,59 @@ impl Database {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// A task's wake interval in seconds and when it was last woken, in unix
+    /// seconds: none for a task never set to be woken.
+    pub fn wake(&self, task_id: &str) -> Result<(Option<i64>, Option<i64>)> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT wake_secs, last_wake_at FROM tasks WHERE id = ?1",
+                params![task_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or((None, None)))
+    }
+
+    /// Set how often the task's agent is woken (none: never).
+    pub fn set_wake(&self, task_id: &str, secs: Option<i64>) -> Result<()> {
+        self.conn().execute(
+            "UPDATE tasks SET wake_secs = ?2 WHERE id = ?1",
+            params![task_id, secs],
+        )?;
+        Ok(())
+    }
+
+    /// Note that the task's agent was woken at `at`.
+    pub fn touch_wake(&self, task_id: &str, at: i64) -> Result<()> {
+        self.conn().execute(
+            "UPDATE tasks SET last_wake_at = ?2 WHERE id = ?1",
+            params![task_id, at],
+        )?;
+        Ok(())
+    }
+
+    /// Count a turn ended in session `session_id`.
+    pub fn add_session_turn(&self, session_id: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE task_sessions SET turns = turns + 1 WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        Ok(())
+    }
+
+    /// The turns session `session_id` has ended, and when it was made.
+    pub fn session_age(&self, session_id: &str) -> Result<Option<(i64, i64)>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT turns, created_at FROM task_sessions WHERE session_id = ?1",
+                params![session_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
     /// Give a session a new display name.
     pub fn rename_task_session(&self, session_id: &str, name: &str) -> Result<()> {
         self.conn().execute(

@@ -485,12 +485,16 @@ fn handle_hook(
                     }
                     _ => None,
                 };
+                // Taken whatever the brief is: the marker is for this start.
+                let rotated =
+                    tasks::take_rotated(&task_dir, now).then(|| tasks::ROTATED_LINE.to_string());
                 let context = brief.map(|brief| {
                     let parts: Vec<String> = brief
                         .into_iter()
                         .chain(profile)
                         .chain(policy)
                         .chain(docs)
+                        .chain(rotated)
                         .collect();
                     parts.join("\n\n")
                 });
@@ -671,6 +675,15 @@ fn hook_ctx_with(
                 "plete task-hook {}: could not charge its limits: {e:#}",
                 hook.name
             ),
+        }
+    }
+    // Rotation counts a session's turns, whether or not the task is charged.
+    if let (Some(EventKind::Stopped), Some(task)) = (kind, &task) {
+        if let Err(e) = app.db.add_session_turn(session_id) {
+            eprintln!(
+                "plete task-hook {}: could not count the turn of task {}: {e:#}",
+                hook.name, task.slug
+            );
         }
     }
     if let (true, Some(task)) = (charges && attributed, &task) {
@@ -1660,6 +1673,36 @@ mod tests {
         assert!(!ctx.attributed);
         assert_eq!(used(&ctx.app, "w"), (0, 0));
         assert_eq!(ctx.threshold, Threshold::None);
+    }
+
+    /// A turn's end counts toward the session it ended in, charged or not.
+    #[test]
+    fn a_stop_counts_a_turn_for_its_own_session_only() {
+        let (_home, app) = lab();
+        let w = app.db.get_task("w").unwrap().unwrap();
+        for id in ["s", "other"] {
+            app.db
+                .upsert_task_session(&TaskSessionRecord {
+                    session_id: id.into(),
+                    task_id: w.id.clone(),
+                    parent_id: None,
+                    name: "w".into(),
+                    created_at: 50,
+                    last_activity: 50,
+                })
+                .unwrap();
+        }
+        let dir = busy_w(&app);
+        let open = || -> Result<App> { panic!("the app is open already") };
+        // Not attributed, so nothing is charged: the turn is counted all the same.
+        let stop = hook("Stop", EventKind::Stopped);
+        let ctx = hook_ctx_with(Some(app), &open, &dir, "w", &stop, 400, &|_| false).unwrap();
+        assert_eq!(ctx.app.db.session_age("s").unwrap(), Some((1, 50)));
+        assert_eq!(ctx.app.db.session_age("other").unwrap(), Some((0, 50)));
+        // Other events are no turn.
+        let idle = hook("Notification", EventKind::Idle);
+        let ctx = hook_ctx_with(Some(ctx.app), &open, &dir, "w", &idle, 410, &|_| false).unwrap();
+        assert_eq!(ctx.app.db.session_age("s").unwrap(), Some((1, 50)));
     }
 
     #[test]
