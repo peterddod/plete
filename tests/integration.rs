@@ -9354,6 +9354,9 @@ action = "manager:api"
 [[assistant.rules]]
 on = ["review_requested"]
 action = "assistant"
+
+[[assistant.rules]]
+action = "notify"
 "#,
     )
     .unwrap();
