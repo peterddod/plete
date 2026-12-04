@@ -1507,19 +1507,13 @@ fn tell_stuck_ci(app: &App, events: &[Event], state: &WatchState) {
                 }
                 Err(e) => eprintln!("plete: could not tell the user {place} is stuck: {e:#}"),
             },
-            // Someone else's PR: GitHub tells the user already.
+            // A PR of the user's that no task has: stuck tells at any depth.
             Ok(None) => {
-                let mut e = github_notification(event);
-                e.kind = "ci".into();
-                e.pr = Some(event.url.clone()).filter(|u| notify::openable_url(u));
-                scope::tell(
-                    app,
-                    scope::Decision {
-                        push: false,
-                        reason: "CI failing on a PR no task has; GitHub tells you",
-                    },
-                    e,
-                );
+                if let Some(mut e) = scope::event_for(app, &scope::Origin::nobody(), raise) {
+                    e.link = Some(event.url.clone()).filter(|u| notify::openable_url(u));
+                    e.pr = e.link.clone();
+                    notify::event(app, e);
+                }
             }
             Err(e) => eprintln!("plete: could not tell the user {place} is stuck: {e:#}"),
         }

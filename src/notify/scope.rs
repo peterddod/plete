@@ -83,7 +83,6 @@ impl Origin {
     }
 
     /// About no task: only what tells at any depth tells.
-    #[cfg(test)]
     pub fn nobody() -> Origin {
         Origin {
             level: None,

@@ -1594,6 +1594,8 @@ mod tests {
     #[test]
     fn plete_brief_prints_what_was_kept_and_the_asks_held_then_moves_the_cursor() {
         let (_dir, app, w) = lab();
+        // Told to the user, so nothing is held back for the brief's other section.
+        app.db.set_task_notify("w", Some(true)).unwrap();
         let root = assistant::ensure(&app).unwrap();
         let home = tasks::task_dir(&app, &root);
         let brief =
