@@ -203,6 +203,18 @@ fn send_from(
     Ok((id, delivered))
 }
 
+/// What a sign-off request's body starts with: it is stored as a question,
+/// and told to the user as a `signoff`.
+pub const SIGNOFF_TAG: &str = "[sign-off] ";
+
+/// The notification kind of a report of `kind` with `body`.
+fn notify_kind(kind: ReportKind, body: &str) -> &'static str {
+    match kind == ReportKind::Question && body.starts_with(SIGNOFF_TAG) {
+        true => "signoff",
+        false => kind.as_str(),
+    }
+}
+
 /// What the user may be told of report `id` from `src`: its asks and its
 /// done, as [`scope`] decides.
 fn report_raise(src: &Source, id: i64, kind: ReportKind, body: &str) -> Option<Raise> {
@@ -214,7 +226,7 @@ fn report_raise(src: &Source, id: i64, kind: ReportKind, body: &str) -> Option<R
     };
     Some(Raise {
         raised,
-        kind: kind.as_str(),
+        kind: notify_kind(kind, body),
         reference: Some(format!("r{id}")),
         title: format!("plete: {} {what} (#{id})", src.label),
         subtitle: Some(src.path.clone()),
@@ -456,7 +468,7 @@ fn escalate_with(
         if wanted {
             notifier(Event {
                 why: Why::NeedsUser,
-                kind: row.kind.as_str().into(),
+                kind: notify_kind(row.kind, &row.body).into(),
                 level: Some(asker.level(app)),
                 task: Some(asker.slug().to_string()),
                 // Not `r<id>`, which its reaching the assistant may have
@@ -521,7 +533,7 @@ fn tell_reached(
 ) {
     let raise = Raise {
         raised: Raised::Escalated,
-        kind: row.kind.as_str(),
+        kind: notify_kind(row.kind, &row.body),
         reference: Some(format!("r{}", row.id)),
         title: format!(
             "plete: {asker} {} (#{}), {how}",
@@ -2342,6 +2354,24 @@ mod tests {
         let _ = send(&app, &w, ReportKind::Question, "again?", false, false).unwrap();
         let _ = send(&app, &w, ReportKind::Done, "PR #8", false, false).unwrap();
         assert!(told(&app).is_empty());
+    }
+
+    #[test]
+    fn a_signoff_is_a_question_told_as_signoff_by_the_question_rules() {
+        let (_dir, app, w) = lab();
+        let ask = |body: &str| send(&app, &w, ReportKind::Question, body, false, false).unwrap();
+        // Notify off: held back, as a question is.
+        let _ = ask(&format!("{SIGNOFF_TAG}ship v2?"));
+        assert!(told(&app).is_empty());
+        app.db.set_task_notify("w", Some(true)).unwrap();
+        let (id, _) = ask(&format!("{SIGNOFF_TAG}ship v3?"));
+        let _ = ask("which DB?");
+        let kinds: Vec<String> = told(&app).into_iter().map(|t| t.1).collect();
+        assert_eq!(kinds, ["signoff", "question"]);
+        assert_eq!(
+            app.db.get_report(id).unwrap().unwrap().kind,
+            ReportKind::Question
+        );
     }
 
     #[test]

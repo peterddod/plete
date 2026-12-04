@@ -408,6 +408,10 @@ pub enum ReportCommands {
     Question {
         #[arg(allow_hyphen_values = true)]
         message: String,
+        /// The question is a request for sign-off: it is marked so, and
+        /// notifies as 🙋 "needs your sign-off"
+        #[arg(long)]
+        signoff: bool,
         /// Push it to the assistant now, if this task holds
         /// `assistant.interrupt` and reports to the assistant: posted at
         /// once at an idle prompt, at the end of a running turn. For what

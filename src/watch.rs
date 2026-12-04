@@ -1496,25 +1496,33 @@ fn tell_stuck_ci(app: &App, events: &[Event], state: &WatchState) {
             body: event.reason.clone(),
             link: None,
         };
-        match pr_origin(app, event) {
-            Ok(origin) => {
-                if let Some(mut e) = scope::event_for(app, &origin, raise) {
-                    e.link = Some(event.url.clone()).filter(|u| notify::openable_url(u));
-                    e.pr = e.link.clone();
-                    notify::event(app, e);
+        match owning_task(app, event) {
+            Ok(Some(task)) => match scope::Origin::task(app, &task) {
+                Ok(origin) => {
+                    if let Some(mut e) = scope::event_for(app, &origin, raise) {
+                        e.link = Some(event.url.clone()).filter(|u| notify::openable_url(u));
+                        e.pr = e.link.clone();
+                        notify::event(app, e);
+                    }
                 }
+                Err(e) => eprintln!("plete: could not tell the user {place} is stuck: {e:#}"),
+            },
+            // Someone else's PR: GitHub tells the user already.
+            Ok(None) => {
+                let mut e = github_notification(event);
+                e.kind = "ci".into();
+                e.pr = Some(event.url.clone()).filter(|u| notify::openable_url(u));
+                scope::tell(
+                    app,
+                    scope::Decision {
+                        push: false,
+                        reason: "CI failing on a PR no task has; GitHub tells you",
+                    },
+                    e,
+                );
             }
             Err(e) => eprintln!("plete: could not tell the user {place} is stuck: {e:#}"),
         }
-    }
-}
-
-/// Who a PR is stuck for: the task that has it, else nobody in particular
-/// (stuck tells at any depth either way).
-fn pr_origin(app: &App, event: &Event) -> Result<scope::Origin> {
-    match owning_task(app, event)? {
-        Some(task) => scope::Origin::task(app, &task),
-        None => Ok(scope::Origin::nobody()),
     }
 }
 

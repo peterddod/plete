@@ -8682,6 +8682,10 @@ action = "assistant"
 [[assistant.rules]]
 on = ["ci_failed"]
 action = "task"
+
+# What no rule above takes tells the user (nothing does by default).
+[[assistant.rules]]
+action = "notify"
 "#,
     )
     .unwrap();
@@ -8843,6 +8847,10 @@ action = "assistant"
 [[assistant.rules]]
 on = ["ci_failed"]
 action = "task"
+
+# What no rule above takes tells the user (nothing does by default).
+[[assistant.rules]]
+action = "notify"
 "#,
     )
     .unwrap();
@@ -8897,15 +8905,68 @@ action = "task"
         "{for_assistant}"
     );
 
-    // And the user hears of them now, with the rest.
-    let notes = notes_once(&notifier, |n| !n.is_empty());
-    assert_eq!(notes.len(), 1, "{notes:?}");
-    assert!(notes[0].starts_with("GitHub: 5 new events|"), "{notes:?}");
+    // Only what the catch-all rule notifies tells the user; the review
+    // request and the failure, held for agents, do not, and are kept for the
+    // brief.
+    let mut notes = notes_once(&notifier, |n| n.len() >= 2);
+    notes.sort();
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert!(notes[0].starts_with("GitHub: mentioned|"), "{notes:?}");
+    assert!(notes[1].starts_with("GitHub: merged|"), "{notes:?}");
+    let kept = std::fs::read_to_string(lab.home().join("run/notify/suppressed.jsonl")).unwrap();
+    assert_eq!(kept.lines().count(), 3, "{kept}");
+}
+
+/// With no `[[assistant.rules]]`, every GitHub event goes to the assistant:
+/// nothing is pushed to the user, and `plete brief` lists what was not, with
+/// why, once.
+#[cfg(unix)]
+#[test]
+fn unmatched_github_events_go_to_the_assistant_and_the_brief_lists_them_once() {
+    let lab = StoreLab::new();
+    let scratch = TempDir::new().unwrap();
+    let gh = stub_watch_gh(scratch.path());
+    let tmux = stub_window_tmux(scratch.path());
+    let notifier = stub_notifier(scratch.path());
+    let path = path_with(&gh);
+    let tmux_env = tmux.to_string_lossy().to_string();
+    let notifier_env = notifier.to_string_lossy().to_string();
+    let env = [
+        ("PATH", path.as_str()),
+        ("PLETE_TMUX", tmux_env.as_str()),
+        ("PLETE_AGENT", "claude"),
+        ("PLETE_NOTIFY_CMD", notifier_env.as_str()),
+    ];
+    std::fs::write(
+        lab.home().join("config.toml"),
+        "scan_roots = []\n[assistant]\npush = false\n",
+    )
+    .unwrap();
+    let output = poll_five_events(&lab, &gh, &env);
+    succeeded(&output);
     assert!(
-        notes[0].contains("review requested acme/api #42"),
-        "{notes:?}"
+        stderr_of(&output).contains("5 new GitHub events: 5 to the assistant"),
+        "{}",
+        stderr_of(&output)
     );
-    assert!(notes[0].contains("checks failed acme/api #42"), "{notes:?}");
+    // CI failing and the mention included: nothing pushed.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(notes(&notifier).is_empty());
+
+    let brief = lab.plete_at(&["brief"], &lab.home(), &env);
+    succeeded(&brief);
+    let text = stdout_of(&brief);
+    assert!(
+        text.contains("5 notifications not pushed to the user"),
+        "{text}"
+    );
+    assert!(text.contains("🔴 CI failing on acme/api #42"), "{text}");
+    assert!(text.contains("💬 mention"), "{text}");
+    assert!(text.contains("GitHub tells you already"), "{text}");
+    // Read: the second brief has no such section.
+    let again = lab.plete_at(&["brief"], &lab.home(), &env);
+    succeeded(&again);
+    assert!(!stdout_of(&again).contains("not pushed to the user"));
 }
 
 #[cfg(unix)]
@@ -8937,6 +8998,10 @@ projects = [{ owner = "acme", number = 3 }]
 [[assistant.rules]]
 on = ["ci_failed"]
 action = "task"
+
+# What no rule above takes tells the user (nothing does by default).
+[[assistant.rules]]
+action = "notify"
 "#,
     )
     .unwrap();
@@ -9061,6 +9126,10 @@ notify = false
 on = ["review_requested", "ci_failed"]
 repos = ["acme/api"]
 action = "manager:api"
+
+# What no rule above takes tells the user (nothing does by default).
+[[assistant.rules]]
+action = "notify"
 "#,
     )
     .unwrap();
@@ -18046,15 +18115,11 @@ action = "assistant"
     assert!(calls_of(&tmux, "new-session").is_empty());
     let watched = kept().matches(r#""kind":"watch""#).count();
     assert!(watched >= 1, "{}", kept());
-    let notes = notes_once(&notifier, |n| {
-        n.iter().any(|l| l.contains("review requested acme/api"))
-    });
-    assert!(
-        notes
-            .iter()
-            .any(|l| l.contains("review requested acme/api")),
-        "{notes:?}"
-    );
+    // Kept for the assistant, not pushed to the user: held back, for the brief.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(notes(&notifier).is_empty());
+    let held = std::fs::read_to_string(lab.home().join("run/notify/suppressed.jsonl")).unwrap();
+    assert!(held.contains("review_requested"), "{held}");
 
     // The user's next prompt to the assistant carries one hidden line.
     let as_assistant = [
