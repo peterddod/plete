@@ -14232,6 +14232,53 @@ fn an_orphan_with_its_environment_stripped_escapes_local_identity_5_7() {
 
 #[cfg(unix)]
 #[test]
+fn a_session_started_after_a_rotation_is_told_to_read_its_state_once() {
+    let lab = StoreLab::new();
+    let x = lab.new_task_with("x", &["--parent", "assistant", "--goal", "stand watch"]);
+    let x_dir = lab.home().join("tasks/x");
+    let background = [("PLETE_BACKGROUND", "1")];
+    let mut x_agent = lab.task_pane("x");
+    let mut start = |session: &str| {
+        let output = x_agent.hook(
+            &lab,
+            Some(&x),
+            "SessionStart",
+            &hook_input("SessionStart", session, &x_dir),
+            &background,
+        );
+        succeeded(&output);
+        let value: serde_json::Value = serde_json::from_str(stdout_of(&output).trim()).unwrap();
+        value["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let line = "You were rotated. Read notes/STATE.md first.";
+    let first = start("11111111-2222-4333-8444-555555555555");
+    assert!(first.contains("Goal: stand watch\n"), "{first}");
+    assert!(!first.contains(line), "{first}");
+
+    // A rotation notes it, and the session it starts is told, once.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    std::fs::write(x_dir.join(".plete/rotated"), now.to_string()).unwrap();
+    let rotated = start("66666666-7777-4888-8999-000000000000");
+    assert!(rotated.contains("Goal: stand watch\n"), "{rotated}");
+    assert!(rotated.trim_end().ends_with(line), "{rotated}");
+    assert!(!x_dir.join(".plete/rotated").exists());
+    let after = start("77777777-8888-4999-8aaa-000000000000");
+    assert!(!after.contains(line), "{after}");
+    // The new session is the task's one.
+    assert_eq!(
+        lab.task_session(&x).as_deref(),
+        Some("77777777-8888-4999-8aaa-000000000000")
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn hooks_tell_the_parent_when_its_task_waits_or_ends() {
     let lab = StoreLab::new();
     let x = lab.new_task_with("x", &["--parent", "assistant", "--goal", "fix the login"]);

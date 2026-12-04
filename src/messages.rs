@@ -2429,6 +2429,39 @@ mod tests {
         assert_eq!(inbox.read().unwrap().len(), 1);
     }
 
+    /// The timers' `wake:` message is an agent's like any other: queued
+    /// when a draft is in the input box, typed in when the agent is idle.
+    #[test]
+    fn a_wake_message_is_queued_behind_a_draft_and_typed_when_idle() {
+        let text = crate::wake::WAKE_TEXT;
+        let task = task_in(Some(State::Idle));
+        let drafting = Fake {
+            alive: true,
+            hooks: true,
+            draft: true,
+            ..Fake::default()
+        };
+        assert_eq!(
+            deliver(task.path(), &drafting, text, Sender::Agent, None).unwrap(),
+            Delivered::Queued
+        );
+        assert!(drafting.typed.borrow().is_empty());
+        assert!(crate::wake::wake_pending(task.path()));
+
+        let task = task_in(Some(State::Idle));
+        let idle = Fake {
+            alive: true,
+            hooks: true,
+            ..Fake::default()
+        };
+        assert_eq!(
+            deliver(task.path(), &idle, text, Sender::Agent, None).unwrap(),
+            Delivered::Typed
+        );
+        assert_eq!(*idle.typed.borrow(), [text]);
+        assert!(!crate::wake::wake_pending(task.path()));
+    }
+
     #[test]
     fn the_queue_is_typed_in_when_the_agent_sits_idle() {
         let task = task_in(Some(State::Idle));

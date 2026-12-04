@@ -8,16 +8,22 @@
 //! with leave to repair, and from `plete doctor wake` without. A session is
 //! only resumed when it is idle, has no draft and nobody has typed in its
 //! window for a while, and at most once a day.
+//!
+//! Also here, for standing agents, from the same poll: [`sweep_timers`] wakes
+//! an idle task whose `wake` interval has passed, with a `wake:` message, and
+//! [`sweep_rotations`] ends a session that has run its profile's `rotate`
+//! turns or hours and starts a fresh one. Neither is the wake channel
+//! repair above, and `plete doctor wake` shows only that.
 
 use anyhow::Result;
 
 use crate::agent::AgentSpec;
 use crate::assistant;
-use crate::commands::task::{end_and_resume, warn_all};
+use crate::commands::task::{end_and_resume, end_and_start_fresh, warn_all};
 use crate::context::App;
 use crate::db::tasks::{Role, TaskRecord, TaskState};
 use crate::manager::run;
-use crate::messages::{self, Sender};
+use crate::messages::{self, Agent, Sender, TmuxAgent};
 use crate::permissions;
 use crate::render::{Class, Meta};
 use crate::runtime::{self, Admission};
@@ -266,6 +272,177 @@ fn resume(app: &App, live: &Live, why: RepairWhy, now: i64) -> Result<()> {
     Ok(())
 }
 
+/// What `plete watch` sends an idle task whose `wake` interval has passed.
+pub const WAKE_TEXT: &str = "wake: check your queue";
+
+/// What decides whether a task is woken now.
+#[derive(Debug, Clone, Copy)]
+pub struct TimerFacts {
+    /// Its `wake` interval, in seconds.
+    pub secs: i64,
+    /// When it was last woken, and when its agent last did anything.
+    pub last_wake_at: Option<i64>,
+    pub last_activity: i64,
+    /// Paused or stopped, itself or above it: over its budget is the same.
+    pub held: bool,
+    /// Its agent is running a turn, waiting on a prompt or starting. One
+    /// that is idle, or not running (a message queues, or the start gate
+    /// decides to start it), is not.
+    pub busy: bool,
+    /// A `wake:` message is still in its inbox.
+    pub pending: bool,
+    pub now: i64,
+}
+
+/// Whether to wake a task now: its interval has passed since it was last
+/// woken or last active, and nothing stops it.
+pub fn timer_due(f: &TimerFacts) -> bool {
+    let since = f.last_wake_at.unwrap_or(0).max(f.last_activity);
+    !f.held && !f.busy && !f.pending && f.now - since >= f.secs
+}
+
+/// Whether a `wake:` message sent by plete waits in the inbox of the task
+/// in `dir`.
+pub fn wake_pending(dir: &std::path::Path) -> bool {
+    messages::Inbox::lock(dir)
+        .and_then(|inbox| inbox.read())
+        .is_ok_and(|queued| {
+            queued
+                .iter()
+                .any(|q| q.from == Sender::Agent && q.message == WAKE_TEXT)
+        })
+}
+
+/// Wake each active task whose timer is due ([`timer_due`]), by a message
+/// through [`messages::deliver`]: typed in when its agent is idle, queued
+/// for its next start when it is not running. The slugs woken. A task that
+/// cannot be told is warned of and tried again next poll.
+pub fn sweep_timers(app: &App, now: i64) -> Result<Vec<String>> {
+    sweep_timers_with(app, now, tmux_agent)
+}
+
+/// A task's agent as [`messages::deliver`] reaches it.
+type AgentOf = for<'t> fn(&'t App, &'t TaskRecord) -> Box<dyn Agent + 't>;
+
+fn tmux_agent<'t>(app: &'t App, task: &'t TaskRecord) -> Box<dyn Agent + 't> {
+    Box::new(TmuxAgent::new(app, task))
+}
+
+fn sweep_timers_with(app: &App, now: i64, agent_of: AgentOf) -> Result<Vec<String>> {
+    let mut woken = Vec::new();
+    for task in app.db.list_tasks(Some(TaskState::Active))? {
+        let (Some(secs), last_wake_at) = app.db.wake(&task.id)? else {
+            continue;
+        };
+        if task.kind != crate::db::tasks::TaskKind::Work {
+            continue;
+        }
+        let dir = tasks::task_dir(app, &task);
+        let agent = agent_of(app, &task);
+        let activity = status::activity(agent.status(&dir).as_ref(), agent.alive());
+        let facts = TimerFacts {
+            secs,
+            last_wake_at,
+            last_activity: runtime::last_activity(app, &task),
+            held: run::hold(app, &task)?.is_some(),
+            busy: !matches!(
+                activity,
+                status::Activity::Idle { .. }
+                    | status::Activity::NotStarted
+                    | status::Activity::NotRunning
+                    | status::Activity::Ended
+            ),
+            pending: wake_pending(&dir),
+            now,
+        };
+        if !timer_due(&facts) {
+            continue;
+        }
+        match messages::deliver(&dir, agent.as_ref(), WAKE_TEXT, Sender::Agent, None) {
+            Ok(_) => {
+                app.db.touch_wake(&task.id, now)?;
+                woken.push(task.slug.clone());
+            }
+            Err(e) => eprintln!("plete: warning: could not wake task {}: {e:#}", task.slug),
+        }
+    }
+    Ok(woken)
+}
+
+/// Whether a session that has ended `turns` turns and was made at `created`
+/// has run `rotate`'s limit by `now`: the turns, or the hours, whichever is
+/// reached first.
+pub fn rotation_due(rotate: &crate::profiles::Rotate, turns: i64, created: i64, now: i64) -> bool {
+    rotate.turns.is_some_and(|max| turns >= i64::from(max))
+        || rotate
+            .hours
+            .is_some_and(|max| now - created >= i64::from(max) * 3600)
+}
+
+/// End each running task's session that has run its profile's `rotate` and
+/// start a fresh one in the same task, told to read `notes/STATE.md`. Only
+/// when the agent is idle, with no draft and nobody typing ([`ready`]), so
+/// no turn is cut. The profile is read at each poll, so an edit applies to a
+/// live task; a task whose profile is gone or has no `rotate` is left alone.
+/// The slugs rotated.
+pub fn sweep_rotations(app: &App, now: i64) -> Result<Vec<String>> {
+    let mut rotated = Vec::new();
+    for live in live_sessions(app)? {
+        let task = &live.task;
+        if live.assistant.is_some() || task.kind != crate::db::tasks::TaskKind::Work {
+            continue;
+        }
+        let rotate = match crate::profiles::of_task(app, task) {
+            Ok(Some(profile)) => profile.settings.rotate,
+            Ok(None) => None,
+            Err(e) => {
+                eprintln!(
+                    "plete: warning: could not read task {}'s profile: {e:#}",
+                    task.slug
+                );
+                None
+            }
+        };
+        let Some(rotate) = rotate else {
+            continue;
+        };
+        let Some((turns, created)) = app.db.session_age(&live.session)? else {
+            continue;
+        };
+        if !rotation_due(&rotate, turns, created, now) || !is_ready(app, &live, now) {
+            continue;
+        }
+        // The fresh session is told by the start hook's context, which only
+        // some harnesses take.
+        if !AgentSpec::from_config(&app.config)
+            .is_ok_and(|s| s.harness.session_context_output("").is_some())
+        {
+            eprintln!(
+                "plete: warning: task {} is due a rotation, which this harness does not support",
+                task.slug
+            );
+            continue;
+        }
+        match end_and_start_fresh(app, task, Admission::Bypass) {
+            Ok(running) => {
+                warn_all(&running.warnings);
+                let action = format!(
+                    "rotated task {}: ended session {} ({turns} turns) for a fresh one",
+                    task.slug, live.session
+                );
+                if let Err(e) =
+                    permissions::log_wake(&app.home, &action, permissions::Outcome::Done)
+                {
+                    eprintln!("plete: warning: {e:#}");
+                }
+                rotated.push(task.slug.clone());
+            }
+            Err(e) => eprintln!("plete: warning: could not rotate task {}: {e:#}", task.slug),
+        }
+    }
+    Ok(rotated)
+}
+
 /// Queue `action` as a digest item for the assistant, if it is rendered
 /// quietly: it rides the next post, which this neither types nor starts.
 fn note_in_digest(app: &App, action: &str) -> Result<()> {
@@ -450,5 +627,286 @@ mod tests {
         };
         note_in_digest(&app, "resumed").unwrap();
         assert!(app.db.get_assistant_task().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_timer_is_due_when_the_interval_has_passed_since_a_wake_or_activity() {
+        let base = TimerFacts {
+            secs: 900,
+            last_wake_at: None,
+            last_activity: 0,
+            held: false,
+            busy: false,
+            pending: false,
+            now: 10_000,
+        };
+        assert!(timer_due(&base));
+        // Counted from the later of the last wake and the last activity.
+        let at = |wake: Option<i64>, active: i64| {
+            timer_due(&TimerFacts {
+                last_wake_at: wake,
+                last_activity: active,
+                ..base
+            })
+        };
+        assert!(at(Some(9_100), 0));
+        assert!(!at(Some(9_101), 0));
+        assert!(!at(None, 9_101));
+        assert!(at(Some(9_000), 9_100));
+        assert!(!at(Some(9_101), 9_100));
+        assert!(!at(Some(0), 9_500));
+        // Held, busy or a wake waiting: never.
+        for blocked in [
+            TimerFacts { held: true, ..base },
+            TimerFacts { busy: true, ..base },
+            TimerFacts {
+                pending: true,
+                ..base
+            },
+        ] {
+            assert!(!timer_due(&blocked), "{blocked:?}");
+        }
+    }
+
+    /// An agent of files: alive when `alive` is in its directory, typed into
+    /// `typed`, never started.
+    struct FileAgent(std::path::PathBuf);
+
+    impl Agent for FileAgent {
+        fn alive(&self) -> bool {
+            self.0.join("alive").exists()
+        }
+        fn has_hooks(&self) -> bool {
+            true
+        }
+        fn type_in(&self, text: &str) -> Result<()> {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.0.join("typed"))?;
+            writeln!(file, "{text}")?;
+            Ok(())
+        }
+        fn start(
+            &self,
+            _prompt: &str,
+            _guard: Option<&run::StartGuard>,
+        ) -> Result<crate::runtime::Started> {
+            anyhow::bail!("a test starts nothing")
+        }
+        fn can_start(&self) -> bool {
+            false
+        }
+    }
+
+    fn file_agent<'t>(app: &'t App, task: &'t TaskRecord) -> Box<dyn Agent + 't> {
+        Box::new(FileAgent(tasks::task_dir(app, task)))
+    }
+
+    /// A temp home with an active task `slug` (profile `watcher`), woken
+    /// every 15 minutes, last active at 100, in its own directory.
+    fn timer_lab(slug: &str) -> (tempfile::TempDir, App, std::path::PathBuf) {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("plete");
+        std::fs::create_dir_all(&path).unwrap();
+        let path = path.canonicalize().unwrap();
+        let app = App {
+            config: crate::config::load_or_create(&path).unwrap(),
+            db: crate::db::Database::open(&crate::config::index_path(&path)).unwrap(),
+            new_home: None,
+            home: path,
+        };
+        let task = TaskRecord {
+            id: format!("{slug}-id"),
+            slug: slug.into(),
+            name: slug.into(),
+            project: None,
+            kind: crate::db::tasks::TaskKind::Work,
+            state: TaskState::Active,
+            created_at: 0,
+            last_activity: 100,
+            parent_id: None,
+            placement: crate::placement::Placement::Local,
+            run_state: crate::db::tasks::RunState::Run,
+            run_state_by: None,
+            max_children: None,
+        };
+        app.db.insert_task(&task).unwrap();
+        app.db.set_wake(&task.id, Some(900)).unwrap();
+        let dir = tasks::task_dir(&app, &task);
+        std::fs::create_dir_all(tasks::marker_dir(&dir)).unwrap();
+        (home, app, dir)
+    }
+
+    fn set_status(dir: &std::path::Path, state: State, at: i64) {
+        status::write_status(
+            dir,
+            &SessionStatus {
+                session_id: "s".into(),
+                state,
+                detail: None,
+                event: "Stop".into(),
+                at,
+                busy_since: None,
+            },
+        )
+        .unwrap();
+    }
+
+    fn typed(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("typed"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn an_idle_task_is_woken_once_per_interval_and_never_stacked() {
+        let (_home, app, dir) = timer_lab("watcher");
+        std::fs::write(dir.join("alive"), "").unwrap();
+        set_status(&dir, State::Idle, 150);
+        // Its activity is the status file's, written just now.
+        let t0 = runtime::last_activity(&app, &app.db.get_task("watcher-id").unwrap().unwrap());
+        let sweep = |now| sweep_timers_with(&app, now, file_agent).unwrap();
+        // Not yet: 900s after its last activity.
+        assert!(sweep(t0 + 899).is_empty());
+        assert_eq!(sweep(t0 + 900), ["watcher"]);
+        assert_eq!(typed(&dir), [WAKE_TEXT]);
+        assert_eq!(
+            app.db.wake("watcher-id").unwrap(),
+            (Some(900), Some(t0 + 900))
+        );
+        // Seconds later, or an interval short: nothing more.
+        assert!(sweep(t0 + 901).is_empty());
+        assert!(sweep(t0 + 1799).is_empty());
+        assert_eq!(typed(&dir).len(), 1);
+        // The next interval: once more.
+        assert_eq!(sweep(t0 + 1800), ["watcher"]);
+        assert_eq!(typed(&dir).len(), 2);
+    }
+
+    #[test]
+    fn a_task_that_is_busy_held_or_not_set_is_not_woken() {
+        let (_home, app, dir) = timer_lab("watcher");
+        std::fs::write(dir.join("alive"), "").unwrap();
+        let sweep = |now| sweep_timers_with(&app, now, file_agent).unwrap();
+        // Long after the status files are written.
+        let far = || crate::worktrees::now_secs() + 100_000;
+        // Busy: running a turn, or waiting on the user.
+        for state in [State::Running, State::Waiting] {
+            set_status(&dir, state, 150);
+            assert!(sweep(far()).is_empty(), "{state:?}");
+        }
+        set_status(&dir, State::Idle, 150);
+        // Paused (and a budget's pause is the same row): held.
+        app.db
+            .set_run_state(
+                "watcher-id",
+                crate::db::tasks::RunState::Paused,
+                Some(&crate::db::tasks::Setter::Budget),
+            )
+            .unwrap();
+        assert!(sweep(far()).is_empty());
+        app.db
+            .set_run_state("watcher-id", crate::db::tasks::RunState::Run, None)
+            .unwrap();
+        // Archived, or no interval: not looked at.
+        app.db.set_wake("watcher-id", None).unwrap();
+        assert!(sweep(far()).is_empty());
+        app.db.set_wake("watcher-id", Some(900)).unwrap();
+        app.db
+            .set_task_state("watcher-id", TaskState::Archived)
+            .unwrap();
+        assert!(sweep(far()).is_empty());
+        app.db
+            .set_task_state("watcher-id", TaskState::Active)
+            .unwrap();
+        assert!(typed(&dir).is_empty());
+        assert_eq!(sweep(far()), ["watcher"]);
+    }
+
+    /// Over its budget, a task with the mode on is held (a pause), and one
+    /// with the mode off is not: it wakes freely.
+    #[test]
+    fn budget_off_wakes_a_task_over_its_budget() {
+        let (_home, app, dir) = timer_lab("watcher");
+        std::fs::write(dir.join("alive"), "").unwrap();
+        set_status(&dir, State::Idle, 150);
+        app.db.set_budget_max("watcher-id", Some(10), None).unwrap();
+        app.db.charge("watcher-id", 500, 0).unwrap();
+        app.db.set_budget_mode("watcher-id", Some("off")).unwrap();
+        let far = crate::worktrees::now_secs() + 100_000;
+        assert_eq!(
+            sweep_timers_with(&app, far, file_agent).unwrap(),
+            ["watcher"]
+        );
+        // On, the budget paused it.
+        app.db.set_budget_mode("watcher-id", Some("on")).unwrap();
+        app.db
+            .set_run_state(
+                "watcher-id",
+                crate::db::tasks::RunState::Paused,
+                Some(&crate::db::tasks::Setter::Budget),
+            )
+            .unwrap();
+        assert!(sweep_timers_with(&app, far + 100_000, file_agent)
+            .unwrap()
+            .is_empty());
+    }
+
+    /// An agent that is not running is not started: the message waits in its
+    /// inbox for its next start, and a second is not queued behind it.
+    #[test]
+    fn a_task_that_is_not_running_is_queued_for_once_and_not_started() {
+        let (_home, app, dir) = timer_lab("watcher");
+        let sweep = |now| sweep_timers_with(&app, now, file_agent).unwrap();
+        assert_eq!(sweep(100_000), ["watcher"]);
+        assert!(typed(&dir).is_empty());
+        assert!(wake_pending(&dir));
+        let queued = messages::Inbox::lock(&dir).unwrap().read().unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].message, WAKE_TEXT);
+        // An interval later it is still waiting: nothing stacks.
+        assert!(sweep(200_000).is_empty());
+        assert_eq!(
+            messages::Inbox::lock(&dir).unwrap().read().unwrap().len(),
+            1
+        );
+        // Read (taken from the inbox), and an interval on: woken again.
+        std::fs::write(messages::inbox_path(&dir), "").unwrap();
+        assert!(!wake_pending(&dir));
+        assert_eq!(sweep(300_000), ["watcher"]);
+    }
+
+    #[test]
+    fn rotation_is_due_by_turns_or_hours_whichever_comes_first() {
+        use crate::profiles::Rotate;
+        let both = Rotate {
+            turns: Some(200),
+            hours: Some(6),
+        };
+        let created = 1_000;
+        let due =
+            |r: &Rotate, turns, hours: i64| rotation_due(r, turns, created, created + hours * 3600);
+        assert!(!due(&both, 199, 5));
+        assert!(due(&both, 200, 0));
+        assert!(due(&both, 0, 6));
+        assert!(due(&both, 500, 9));
+        let turns = Rotate {
+            turns: Some(3),
+            hours: None,
+        };
+        assert!(!due(&turns, 2, 1000));
+        assert!(due(&turns, 3, 0));
+        let hours = Rotate {
+            turns: None,
+            hours: Some(1),
+        };
+        assert!(!due(&hours, 10_000, 0));
+        assert!(due(&hours, 0, 1));
+        // The hour is to the second.
+        assert!(!rotation_due(&hours, 0, created, created + 3599));
     }
 }

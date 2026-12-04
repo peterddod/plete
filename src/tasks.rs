@@ -244,6 +244,38 @@ pub fn marker_dir(dir: &Path) -> PathBuf {
     dir.join(WRITE_MARKER_DIR)
 }
 
+/// What a session started after a rotation is told, once its brief is.
+pub const ROTATED_LINE: &str = "You were rotated. Read notes/STATE.md first.";
+
+/// How long a rotation's marker holds: the start it is for is made at once.
+const ROTATED_SECS: i64 = 600;
+
+fn rotated_path(dir: &Path) -> PathBuf {
+    marker_dir(dir).join("rotated")
+}
+
+/// Note that the next session `dir`'s agent starts is a rotation's: a new
+/// one, not the task's last resumed, and told it was rotated.
+pub fn mark_rotated(dir: &Path, now: i64) -> Result<()> {
+    std::fs::write(rotated_path(dir), now.to_string())
+        .with_context(|| format!("write {}", rotated_path(dir).display()))
+}
+
+/// Whether [`mark_rotated`] was called for `dir` lately and not taken yet.
+pub fn rotated(dir: &Path, now: i64) -> bool {
+    std::fs::read_to_string(rotated_path(dir))
+        .ok()
+        .and_then(|text| text.trim().parse::<i64>().ok())
+        .is_some_and(|at| now - at <= ROTATED_SECS)
+}
+
+/// [`rotated`], and the note removed: the session that started is told.
+pub fn take_rotated(dir: &Path, now: i64) -> bool {
+    let was = rotated(dir, now);
+    let _ = std::fs::remove_file(rotated_path(dir));
+    was
+}
+
 pub fn worktree_dir(app: &App, task: &TaskRecord, dir_name: &str) -> PathBuf {
     task_dir(app, task).join(dir_name)
 }
@@ -4295,5 +4327,21 @@ mod tests {
         ] {
             assert!(skill.contains(needle), "skill does not mention {needle}");
         }
+    }
+
+    #[test]
+    fn a_rotation_note_is_taken_once_and_goes_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(marker_dir(dir.path())).unwrap();
+        assert!(!rotated(dir.path(), 1000));
+        mark_rotated(dir.path(), 1000).unwrap();
+        assert!(rotated(dir.path(), 1000 + 600));
+        assert!(!rotated(dir.path(), 1000 + 601));
+        assert!(take_rotated(dir.path(), 1100));
+        assert!(!take_rotated(dir.path(), 1100));
+        // Stale, it is removed all the same and says nothing.
+        mark_rotated(dir.path(), 1000).unwrap();
+        assert!(!take_rotated(dir.path(), 9000));
+        assert!(!rotated(dir.path(), 1000));
     }
 }

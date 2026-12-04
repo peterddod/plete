@@ -1728,6 +1728,14 @@ pub fn run_once(app: &App, due: bool) -> Result<()> {
     if let Err(e) = crate::wake::sweep_wake(app, now_secs(), true) {
         eprintln!("plete: warning: could not look at the wake channels: {e:#}");
     }
+    // Standing agents: idle tasks whose wake interval has passed are woken,
+    // and sessions that have run their profile's rotate are renewed.
+    if let Err(e) = crate::wake::sweep_timers(app, now_secs()) {
+        eprintln!("plete: warning: could not wake tasks: {e:#}");
+    }
+    if let Err(e) = crate::wake::sweep_rotations(app, now_secs()) {
+        eprintln!("plete: warning: could not rotate sessions: {e:#}");
+    }
     // Lines a task's inbox could not take are told of once. The assistant is
     // no task to list.
     match app.db.list_tasks(Some(TaskState::Active)) {

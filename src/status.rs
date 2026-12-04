@@ -485,12 +485,16 @@ fn handle_hook(
                     }
                     _ => None,
                 };
+                // Taken whatever the brief is: the marker is for this start.
+                let rotated =
+                    tasks::take_rotated(&task_dir, now).then(|| tasks::ROTATED_LINE.to_string());
                 let context = brief.map(|brief| {
                     let parts: Vec<String> = brief
                         .into_iter()
                         .chain(profile)
                         .chain(policy)
                         .chain(docs)
+                        .chain(rotated)
                         .collect();
                     parts.join("\n\n")
                 });

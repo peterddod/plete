@@ -1108,6 +1108,33 @@ pub(crate) fn end_and_resume(
     })
 }
 
+/// End `task`'s agent and start it again in a new session, in the same tmux
+/// session, told it was rotated. As [`end_and_resume`], but nothing is
+/// resumed: the new session becomes the task's one when its start hook runs
+/// (`record_session`), so the task still has a single session.
+pub(crate) fn end_and_start_fresh(
+    app: &App,
+    task: &TaskRecord,
+    admission: Admission,
+) -> Result<runtime::Running> {
+    let now = now_secs();
+    if let Err(e) = status::fold_busy(app, task, true, now) {
+        eprintln!("plete: could not charge task {}'s budget: {e:#}", task.slug);
+    }
+    // Before the old agent ends, so no start comes between.
+    tasks::mark_rotated(&tasks::task_dir(app, task), now)?;
+    runtime::stop(task)?;
+    app.db.delete_task_anchors(&task.id, AnchorKind::Pane)?;
+    runtime::ensure_running(app, task, None, None, admission).with_context(|| {
+        format!(
+            "ended task {}'s agent to rotate it, but could not start it again; \
+             `plete task open {}` starts it",
+            called(app, task),
+            task.slug
+        )
+    })
+}
+
 /// [`restart`] for the assistant: each of its running windows, ended and
 /// resumed in a new one. Only the user does it, from outside them.
 fn restart_assistant(app: &App, force: bool) -> Result<()> {
