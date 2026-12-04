@@ -990,6 +990,84 @@ impl RoleRules {
     }
 }
 
+/// The least a task may be woken at, whatever `[tasks] min_wake` says.
+pub const MIN_WAKE_SECS: i64 = 60;
+
+/// An interval as `15m`: a whole number and `s`, `m`, `h` or `d`, in
+/// seconds.
+pub fn parse_interval(text: &str) -> Result<i64> {
+    let text = text.trim();
+    let Some(unit) = text.chars().last() else {
+        bail!("give an interval such as 15m (s, m, h or d)");
+    };
+    let per = match unit {
+        's' => 1,
+        'm' => 60,
+        'h' => 3600,
+        'd' => 86400,
+        _ => bail!("{text:?} is no interval: write a whole number and s, m, h or d, as 15m"),
+    };
+    let number = &text[..text.len() - 1];
+    match number.parse::<i64>() {
+        Ok(n) if n > 0 => n
+            .checked_mul(per)
+            .ok_or_else(|| anyhow!("{text:?} is too long an interval")),
+        _ => bail!("{text:?} is no interval: write a whole number and s, m, h or d, as 15m"),
+    }
+}
+
+/// A wake interval as a profile or `--wake` writes it, in seconds; `off`
+/// is none. Not below [`MIN_WAKE_SECS`] (the profile's check, which knows
+/// no config).
+pub fn parse_wake(text: &str) -> Result<Option<i64>> {
+    if text.trim() == "off" {
+        return Ok(None);
+    }
+    let secs = parse_interval(text)?;
+    if secs < MIN_WAKE_SECS {
+        bail!("{text:?} is too often: the least is 1m");
+    }
+    Ok(Some(secs))
+}
+
+/// A wake interval as `15m`, or `off`.
+pub fn interval_label(secs: Option<i64>) -> String {
+    match secs {
+        None => "off".into(),
+        Some(s) if s % 86400 == 0 => format!("{}d", s / 86400),
+        Some(s) if s % 3600 == 0 => format!("{}h", s / 3600),
+        Some(s) if s % 60 == 0 => format!("{}m", s / 60),
+        Some(s) => format!("{s}s"),
+    }
+}
+
+impl Config {
+    /// The shortest wake interval: `[tasks] min_wake`, at least a minute.
+    pub fn min_wake_secs(&self) -> Result<i64> {
+        match &self.tasks.min_wake {
+            Some(text) => Ok(parse_interval(text)
+                .map_err(|e| anyhow!("[tasks] min_wake: {e}"))?
+                .max(MIN_WAKE_SECS)),
+            None => Ok(MIN_WAKE_SECS),
+        }
+    }
+
+    /// [`parse_wake`], and not under `[tasks] min_wake`.
+    pub fn wake_secs(&self, text: &str) -> Result<Option<i64>> {
+        let Some(secs) = parse_wake(text)? else {
+            return Ok(None);
+        };
+        let floor = self.min_wake_secs()?;
+        if secs < floor {
+            bail!(
+                "{text:?} is too often: `[tasks] min_wake` is {}",
+                self.tasks.min_wake.as_deref().unwrap_or("1m")
+            );
+        }
+        Ok(Some(secs))
+    }
+}
+
 /// `[tasks]` in config.toml, and in a project's `project.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1038,6 +1116,11 @@ pub struct GlobalTasksConfig {
     /// capability but [`NAMED_ONLY`]); `[managers] worker_default` before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_allow: Option<Vec<String>>,
+
+    /// The shortest interval a task may be woken at, e.g. `"5m"` (default,
+    /// and least: `"1m"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_wake: Option<String>,
 
     /// Capabilities, besides [`HELD_FLOOR`], that pass down only when named
     /// and are logged and notified when granted.
@@ -2717,6 +2800,46 @@ action = "task"
             format!("{err:#}").contains("names no task: write task:<slug>"),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn a_wake_interval_has_a_unit_and_a_floor() {
+        for (text, secs) in [
+            ("90s", 90),
+            ("15m", 900),
+            ("2h", 7200),
+            ("1d", 86400),
+            (" 1m ", 60),
+        ] {
+            assert_eq!(parse_wake(text).unwrap(), Some(secs), "{text}");
+        }
+        assert_eq!(parse_wake("off").unwrap(), None);
+        for bad in [
+            "", "m", "15", "0m", "-5m", "1.5h", "15 m", "15x", "30s", "59s",
+        ] {
+            assert!(parse_wake(bad).is_err(), "{bad}");
+        }
+        assert!(format!("{:#}", parse_wake("30s").unwrap_err()).contains("the least is 1m"));
+
+        let mut config = Config::default();
+        assert_eq!(config.min_wake_secs().unwrap(), 60);
+        assert_eq!(config.wake_secs("1m").unwrap(), Some(60));
+        // A user may raise the floor, never lower it.
+        config.tasks.min_wake = Some("10m".into());
+        assert_eq!(config.min_wake_secs().unwrap(), 600);
+        assert_eq!(config.wake_secs("10m").unwrap(), Some(600));
+        let e = config.wake_secs("5m").unwrap_err();
+        assert!(
+            format!("{e:#}").contains("`[tasks] min_wake` is 10m"),
+            "{e:#}"
+        );
+        assert_eq!(config.wake_secs("off").unwrap(), None);
+        config.tasks.min_wake = Some("10s".into());
+        assert_eq!(config.min_wake_secs().unwrap(), 60);
+        config.tasks.min_wake = Some("soon".into());
+        assert!(config.min_wake_secs().is_err());
+        let parsed: Config = toml::from_str("[tasks]\nmin_wake = \"5m\"\n").unwrap();
+        assert_eq!(parsed.min_wake_secs().unwrap(), 300);
     }
 
     #[test]

@@ -1733,6 +1733,15 @@ pub fn run_once(app: &App, due: bool) -> Result<()> {
     if let Err(e) = crate::wake::sweep_wake(app, now_secs(), true) {
         eprintln!("plete: warning: could not look at the wake channels: {e:#}");
     }
+    // Standing agents: idle tasks whose wake interval has passed are woken,
+    // and sessions that have run their profile's rotate are renewed.
+    let woken = crate::wake::sweep_timers(app, now_secs()).unwrap_or_else(|e| {
+        eprintln!("plete: warning: could not wake tasks: {e:#}");
+        Vec::new()
+    });
+    if let Err(e) = crate::wake::sweep_rotations(app, now_secs(), &woken) {
+        eprintln!("plete: warning: could not rotate sessions: {e:#}");
+    }
     // Lines a task's inbox could not take are told of once. The assistant is
     // no task to list.
     match app.db.list_tasks(Some(TaskState::Active)) {
@@ -2195,6 +2204,62 @@ pub fn uninstall() -> Result<()> {
         false => eprintln!("plete: the watcher was not installed"),
     }
     Ok(())
+}
+
+/// Whether `plete watch` is polling, which wake-ups need.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatcherState {
+    Running,
+    /// Set up, but no poll has finished lately.
+    NotRunning,
+    NotInstalled,
+}
+
+/// What the watcher is, from the facts: whether its job is `installed`, when
+/// the `last_poll` finished and how often it polls (`tick_secs`; 0 for
+/// never). A poll lately, however it was started, is a running watcher; one
+/// is late after three ticks.
+pub fn watcher_state_from(
+    installed: bool,
+    last_poll: Option<i64>,
+    tick_secs: u64,
+    now: i64,
+) -> WatcherState {
+    let late = (tick_secs.max(60) as i64).saturating_mul(3);
+    match (last_poll, installed) {
+        (Some(at), _) if now - at <= late => WatcherState::Running,
+        (_, true) => WatcherState::NotRunning,
+        (_, false) => WatcherState::NotInstalled,
+    }
+}
+
+/// The watcher as it is now. The job's plist is only looked for under the
+/// user's home outside tests, which must not read it.
+pub fn watcher_state(app: &App) -> WatcherState {
+    let installed = !cfg!(test) && installed();
+    let last_poll = load_state(&config::watch_state_path(&app.home)).last_run;
+    watcher_state_from(installed, last_poll, tick(app), now_secs())
+}
+
+/// One line saying `what` needs `plete watch` running and it is not; none
+/// when it is.
+pub fn watcher_warning(app: &App, what: &str) -> Option<String> {
+    let how = match watcher_state(app) {
+        WatcherState::Running => return None,
+        WatcherState::NotRunning => {
+            "it is installed but has not polled lately; check \
+             `plete watch status`"
+        }
+        WatcherState::NotInstalled => "it is not installed; `plete watch install`",
+    };
+    Some(format!("plete: {what} need `plete watch` running; {how}"))
+}
+
+/// Say on stderr what [`watcher_warning`] says.
+pub fn warn_unless_watching(app: &App, what: &str) {
+    if let Some(line) = watcher_warning(app, what) {
+        eprintln!("{line}");
+    }
 }
 
 /// `plete watch status`.
@@ -3760,6 +3825,56 @@ mod tests {
 
     /// With no active task of the slug the event is handed to the assistant,
     /// not to the task rule's absent target.
+    #[test]
+    fn the_watcher_is_running_when_it_polled_lately() {
+        use WatcherState::*;
+        // (installed, last poll, tick, now) -> state
+        let table = [
+            (false, Some(1000), 60, 1100, Running),
+            (true, Some(1000), 60, 1100, Running),
+            // Not installed as a job, but polled by hand or by systemd.
+            (false, Some(1000), 60, 1180, Running),
+            (false, Some(1000), 60, 1181, NotInstalled),
+            (true, Some(1000), 60, 1181, NotRunning),
+            (true, None, 60, 1181, NotRunning),
+            (false, None, 60, 1181, NotInstalled),
+            // A slow tick allows a slow poll.
+            (true, Some(1000), 600, 2700, Running),
+            (true, Some(1000), 600, 2801, NotRunning),
+        ];
+        for (installed, last, tick, now, want) in table {
+            assert_eq!(
+                watcher_state_from(installed, last, tick, now),
+                want,
+                "{installed} {last:?} {tick} {now}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_wake_warning_names_the_fix_and_is_silent_when_the_watcher_runs() {
+        let (_dir, app) = authors_app();
+        let line = watcher_warning(&app, "wake-ups").unwrap();
+        assert!(
+            line.contains("wake-ups need `plete watch` running"),
+            "{line}"
+        );
+        assert!(
+            line.contains("not installed; `plete watch install`"),
+            "{line}"
+        );
+        let state = WatchState {
+            last_run: Some(now_secs()),
+            ..WatchState::default()
+        };
+        std::fs::write(
+            config::watch_state_path(&app.home),
+            serde_json::to_string(&state).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(watcher_warning(&app, "wake-ups"), None);
+    }
+
     #[test]
     fn a_task_rule_with_no_active_task_falls_back_to_the_assistant() {
         let dir = tempfile::tempdir().unwrap();

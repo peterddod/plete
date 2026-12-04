@@ -50,6 +50,8 @@ pub struct NewTaskArgs<'a> {
     pub agent: Option<&'a str>,
     /// `--cold`: start without the profile's warm-up.
     pub cold: bool,
+    /// `--wake`: how often to wake its agent, as typed.
+    pub wake: Option<&'a str>,
     pub delegation: &'a Delegation,
 }
 
@@ -105,6 +107,12 @@ pub fn new(app: &App, args: &NewTaskArgs) -> Result<()> {
         )?),
         None => None,
     };
+    // Read before anything is made: a bad interval makes nothing.
+    let wake = chosen_wake(
+        app,
+        args.wake,
+        profile.as_ref().and_then(|p| p.settings.wake.as_deref()),
+    )?;
     // The user's task is top-level unless given a parent; what the
     // assistant or a manager makes reports to it (M12).
     let plan_for = |d: &Delegation| -> Result<Option<tasks::NewNode>> {
@@ -302,6 +310,10 @@ pub fn new(app: &App, args: &NewTaskArgs) -> Result<()> {
     }
     if let Some(profile) = &profile {
         app.db.set_task_agent(&created.task.id, &profile.name)?;
+    }
+    if let Some(secs) = wake {
+        app.db.set_wake(&created.task.id, Some(secs))?;
+        crate::watch::warn_unless_watching(app, "wake-ups");
     }
     let dir = tasks::task_dir(app, &created.task);
     eprintln!("plete: task {} -> {}", created.task.name, dir.display());
@@ -544,6 +556,18 @@ fn profile_project(
         .filter(|p| crate::projects::load(app, p).is_ok())
 }
 
+/// How often to wake the task: `--wake`, else the profile's `wake`; none
+/// for neither, or `--wake off`.
+fn chosen_wake(app: &App, flag: Option<&str>, profile: Option<&str>) -> Result<Option<i64>> {
+    match flag.or(profile) {
+        Some(text) => app
+            .config
+            .wake_secs(text)
+            .map_err(|e| anyhow::anyhow!("wake: {e}")),
+        None => Ok(None),
+    }
+}
+
 /// `d` with what `profile` sets wherever the command line left it unset:
 /// the grant, the budget and its mode; and the profile's fan-out limit.
 pub(crate) fn with_profile(
@@ -623,6 +647,45 @@ pub(super) fn set_notify_flags(app: &App, id: &str, flags: &NotifyFlags) -> Resu
 /// `plete task quiet`: keep task `name`'s done and questions from notifying
 /// the user, or (`on` false) let them again. Only the user, at their own
 /// terminal, or the assistant: a quiet task is the user's word.
+/// Show, set (`15m`) or clear (`off`) how often task `name`'s idle agent is
+/// woken. Showing prints `15m` or `off` and nothing else on stdout.
+pub fn wake(app: &App, name: &str, interval: Option<&str>) -> Result<()> {
+    let task = permissions::scoped_target(
+        app,
+        Verb::TaskWake,
+        Target::Key {
+            key: name.to_string(),
+            exact: false,
+        },
+    )?;
+    let (label, warning) = apply_wake(app, &task, interval)?;
+    println!("{label}");
+    if let Some(line) = warning {
+        eprintln!("{line}");
+    }
+    Ok(())
+}
+
+/// Set task's wake `interval` (none: leave it), and say what it is now,
+/// with the warning when `plete watch` is not there to send the wake-ups. A
+/// wake that is off never warns.
+fn apply_wake(
+    app: &App,
+    task: &TaskRecord,
+    interval: Option<&str>,
+) -> Result<(String, Option<String>)> {
+    let secs = match interval {
+        Some(text) => {
+            let secs = app.config.wake_secs(text)?;
+            app.db.set_wake(&task.id, secs)?;
+            secs
+        }
+        None => app.db.wake(&task.id)?.0,
+    };
+    let warning = secs.and_then(|_| crate::watch::watcher_warning(app, "wake-ups"));
+    Ok((crate::config::interval_label(secs), warning))
+}
+
 pub fn quiet(app: &App, name: &str, on: bool) -> Result<()> {
     let caller = permissions::caller(app)?;
     let allowed = match &caller {
@@ -1096,6 +1159,33 @@ pub(crate) fn end_and_resume(
         format!(
             "ended task {}'s agent, but could not start it again; `plete task open {} \
              --session {session}` resumes it",
+            called(app, task),
+            task.slug
+        )
+    })
+}
+
+/// End `task`'s agent and start it again in a new session, in the same tmux
+/// session, told it was rotated. As [`end_and_resume`], but nothing is
+/// resumed: the new session becomes the task's one when its start hook runs
+/// (`record_session`), so the task still has a single session.
+pub(crate) fn end_and_start_fresh(
+    app: &App,
+    task: &TaskRecord,
+    admission: Admission,
+) -> Result<runtime::Running> {
+    let now = now_secs();
+    if let Err(e) = status::fold_busy(app, task, true, now) {
+        eprintln!("plete: could not charge task {}'s budget: {e:#}", task.slug);
+    }
+    // Before the old agent ends, so no start comes between.
+    tasks::mark_rotated(&tasks::task_dir(app, task), now)?;
+    runtime::stop(task)?;
+    app.db.delete_task_anchors(&task.id, AnchorKind::Pane)?;
+    runtime::ensure_running(app, task, None, None, admission).with_context(|| {
+        format!(
+            "ended task {}'s agent to rotate it, but could not start it again; \
+             `plete task open {}` starts it",
             called(app, task),
             task.slug
         )
@@ -2609,6 +2699,106 @@ mod tests {
         let task = app.db.get_task("c-id").unwrap().unwrap();
         archive_issues(&app, std::slice::from_ref(&task), Some(ArchiveIssue::Close));
         archive_issues(&app, &[], None);
+    }
+
+    #[test]
+    fn the_wake_flag_beats_the_profile_and_off_clears_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("plete");
+        std::fs::create_dir_all(&home).unwrap();
+        let home = home.canonicalize().unwrap();
+        let app = App {
+            config: crate::config::load_or_create(&home).unwrap(),
+            db: crate::db::Database::open(&crate::config::index_path(&home)).unwrap(),
+            new_home: None,
+            home,
+        };
+        assert_eq!(chosen_wake(&app, None, None).unwrap(), None);
+        assert_eq!(chosen_wake(&app, None, Some("15m")).unwrap(), Some(900));
+        assert_eq!(
+            chosen_wake(&app, Some("2h"), Some("15m")).unwrap(),
+            Some(7200)
+        );
+        assert_eq!(chosen_wake(&app, Some("off"), Some("15m")).unwrap(), None);
+        let e = chosen_wake(&app, Some("30s"), None).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("wake: ") && format!("{e:#}").contains("1m"),
+            "{e:#}"
+        );
+    }
+
+    /// `task wake` shows, sets and clears the interval, and warns that
+    /// `plete watch` must run, except when clearing it or when it runs.
+    #[test]
+    fn task_wake_sets_shows_and_clears_and_warns_without_a_watcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("plete");
+        std::fs::create_dir_all(&home).unwrap();
+        let home = home.canonicalize().unwrap();
+        let mut app = App {
+            config: crate::config::load_or_create(&home).unwrap(),
+            db: crate::db::Database::open(&crate::config::index_path(&home)).unwrap(),
+            new_home: None,
+            home,
+        };
+        let record = TaskRecord {
+            id: "id-w".into(),
+            slug: "watcher".into(),
+            name: "watcher".into(),
+            project: None,
+            kind: TaskKind::Work,
+            state: TaskState::Active,
+            created_at: 0,
+            last_activity: 0,
+            parent_id: None,
+            placement: crate::placement::Placement::Local,
+            run_state: crate::db::tasks::RunState::Run,
+            run_state_by: None,
+            max_children: None,
+        };
+        app.db.insert_task(&record).unwrap();
+        // Nothing set: `off`, and no warning.
+        assert_eq!(
+            apply_wake(&app, &record, None).unwrap(),
+            ("off".into(), None)
+        );
+        // Set, with no watcher: the line says what to do.
+        let (label, warning) = apply_wake(&app, &record, Some("15m")).unwrap();
+        assert_eq!(label, "15m");
+        let warning = warning.unwrap();
+        assert!(
+            warning.contains("wake-ups need `plete watch` running"),
+            "{warning}"
+        );
+        assert!(warning.contains("`plete watch install`"), "{warning}");
+        // Kept: showing it says so, and warns again.
+        assert_eq!(app.db.wake("id-w").unwrap().0, Some(900));
+        let (label, warning) = apply_wake(&app, &record, None).unwrap();
+        assert_eq!((label.as_str(), warning.is_some()), ("15m", true));
+        // Below the floor, and not an interval: refused, and unchanged.
+        for bad in ["30s", "soon"] {
+            assert!(apply_wake(&app, &record, Some(bad)).is_err(), "{bad}");
+        }
+        app.config.tasks.min_wake = Some("20m".into());
+        assert!(apply_wake(&app, &record, Some("15m")).is_err());
+        assert_eq!(app.db.wake("id-w").unwrap().0, Some(900));
+        // Off never warns.
+        let (label, warning) = apply_wake(&app, &record, Some("off")).unwrap();
+        assert_eq!((label.as_str(), warning), ("off", None));
+        assert_eq!(app.db.wake("id-w").unwrap().0, None);
+        // With the watcher polling, no warning.
+        app.config.tasks.min_wake = None;
+        let state = crate::watch::WatchState {
+            last_run: Some(crate::worktrees::now_secs()),
+            ..Default::default()
+        };
+        std::fs::write(
+            crate::config::watch_state_path(&app.home),
+            serde_json::to_string(&state).unwrap(),
+        )
+        .unwrap();
+        let (_, warning) = apply_wake(&app, &record, Some("15m")).unwrap();
+        assert_eq!(warning, None);
     }
 
     #[test]

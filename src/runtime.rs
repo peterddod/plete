@@ -671,6 +671,10 @@ fn pick_session(launch: &Launch, session: Option<&str>) -> Result<(String, Start
             }
             id.to_string()
         }
+        // A rotation starts a session of its own, whatever the task has had.
+        None if crate::tasks::rotated(dir, crate::worktrees::now_secs()) => {
+            return Ok((Uuid::new_v4().to_string(), Start::New));
+        }
         None => match latest_session(dir, known) {
             Some(id) => id,
             None => {
@@ -1875,6 +1879,33 @@ mod tests {
             ungated_warning: false,
             warnings: Vec::new(),
         }
+    }
+
+    /// A rotation's start is a new session, though the task has others to
+    /// resume; once the note is taken the task resumes as it did.
+    #[test]
+    fn a_start_after_a_rotation_is_a_new_session_not_a_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = fake(false);
+        h.have.lock().unwrap().push("old".into());
+        let mut launch = launch_for(h, &["old"], None);
+        launch.dir = dir.path().to_path_buf();
+        std::fs::create_dir_all(crate::tasks::marker_dir(&launch.dir)).unwrap();
+        let (id, start) = pick_session(&launch, None).unwrap();
+        assert_eq!((id.as_str(), start), ("old", Start::Resume));
+        crate::tasks::mark_rotated(&launch.dir, crate::worktrees::now_secs()).unwrap();
+        let (id, start) = pick_session(&launch, None).unwrap();
+        assert_ne!(id, "old");
+        assert_eq!(start, Start::New);
+        // An explicit session is still the one asked for.
+        let (id, start) = pick_session(&launch, Some("old")).unwrap();
+        assert_eq!((id.as_str(), start), ("old", Start::Resume));
+        assert!(crate::tasks::take_rotated(
+            &launch.dir,
+            crate::worktrees::now_secs()
+        ));
+        let (id, _) = pick_session(&launch, None).unwrap();
+        assert_eq!(id, "old");
     }
 
     /// `launch_argv` for `launch`, with what was recorded and when.

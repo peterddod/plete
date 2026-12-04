@@ -500,8 +500,22 @@ pub enum TaskCommands {
         /// Start the agent cold: skip the profile's `[warmup]` for this task
         #[arg(long, requires = "agent")]
         cold: bool,
+        /// Wake its agent when it sits idle this long, as `15m` (s, m, h or
+        /// d; `off` for none), over the profile's `wake`; `plete watch`
+        /// sends the wake-ups
+        #[arg(long, value_name = "INTERVAL")]
+        wake: Option<String>,
         #[command(flatten)]
         delegation: Box<Delegation>,
+    },
+
+    /// Show, set or clear how often a task's idle agent is woken, as `15m`
+    /// (s, m, h or d) or `off`; `plete watch` sends the wake-ups
+    Wake {
+        #[arg(add = ArgValueCandidates::new(task_candidates))]
+        name: String,
+        /// The interval, or `off`; none shows the current one
+        interval: Option<String>,
     },
 
     /// Keep a task's done and questions from notifying the user (what is
@@ -1237,6 +1251,33 @@ mod tests {
 
     fn parse(args: &[&str]) -> Cli {
         Cli::try_parse_from(std::iter::once("plete").chain(args.iter().copied())).unwrap()
+    }
+
+    #[test]
+    fn task_new_takes_a_wake_and_task_wake_shows_or_sets_it() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(std::iter::once("plete").chain(args.iter().copied())).unwrap()
+        };
+        match parse(&["task", "new", "w", "--wake", "15m"]).command {
+            Some(Commands::Task {
+                command: TaskCommands::New { wake, .. },
+            }) => assert_eq!(wake.as_deref(), Some("15m")),
+            _ => panic!("not task new"),
+        }
+        for (args, want) in [
+            (&["task", "wake", "w"][..], None),
+            (&["task", "wake", "w", "off"][..], Some("off")),
+            (&["task", "wake", "w", "2h"][..], Some("2h")),
+        ] {
+            match parse(args).command {
+                Some(Commands::Task {
+                    command: TaskCommands::Wake { name, interval },
+                }) => assert_eq!((name.as_str(), interval.as_deref()), ("w", want)),
+                _ => panic!("not task wake"),
+            }
+        }
+        // No flag for rotation: it is the profile's.
+        assert!(Cli::try_parse_from(["plete", "task", "new", "w", "--rotate-turns", "5"]).is_err());
     }
 
     #[test]

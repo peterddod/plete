@@ -197,6 +197,23 @@ Split work off into a task under you when a part of it stands on its own:
 - `plete task send <name> "…"` tells it something; `plete report answer
   <id> "…"` answers a question it asks, or `plete report escalate <id>`
   passes it to your parent; `plete report ls` lists those you hold.
+
+## Standing work: `notes/STATE.md` and `wake:` messages
+
+A task that runs for a long time, woken on a timer and rotated to a fresh
+session now and then, keeps one file current so no session starts blind:
+
+- `notes/STATE.md` in this workspace: what you are doing, what you are
+  waiting on, the decisions made and why, and the items still pending. Read it
+  first when a session starts, above all when the context says
+  "You were rotated. Read notes/STATE.md first.", and update it as things
+  change, not only at the end. plete does not read or change it.
+- A message that reads `wake: check your queue` comes from plete on a timer
+  (`wake` in your profile, or `plete task wake`), not from a person. It is
+  not a task: look at what is waiting for you (your messages, the PRs and
+  tasks you watch), act on it, update `notes/STATE.md`, and stop. With
+  nothing waiting, say so briefly and stop; the next one comes when the
+  interval has passed.
 "#;
 
 /// Why the setup agent's home is no task to act on.
@@ -242,6 +259,38 @@ pub fn marker_dir(dir: &Path) -> PathBuf {
         }
     }
     dir.join(WRITE_MARKER_DIR)
+}
+
+/// What a session started after a rotation is told, once its brief is.
+pub const ROTATED_LINE: &str = "You were rotated. Read notes/STATE.md first.";
+
+/// How long a rotation's marker holds: the start it is for is made at once.
+const ROTATED_SECS: i64 = 600;
+
+fn rotated_path(dir: &Path) -> PathBuf {
+    marker_dir(dir).join("rotated")
+}
+
+/// Note that the next session `dir`'s agent starts is a rotation's: a new
+/// one, not the task's last resumed, and told it was rotated.
+pub fn mark_rotated(dir: &Path, now: i64) -> Result<()> {
+    std::fs::write(rotated_path(dir), now.to_string())
+        .with_context(|| format!("write {}", rotated_path(dir).display()))
+}
+
+/// Whether [`mark_rotated`] was called for `dir` lately and not taken yet.
+pub fn rotated(dir: &Path, now: i64) -> bool {
+    std::fs::read_to_string(rotated_path(dir))
+        .ok()
+        .and_then(|text| text.trim().parse::<i64>().ok())
+        .is_some_and(|at| now - at <= ROTATED_SECS)
+}
+
+/// [`rotated`], and the note removed: the session that started is told.
+pub fn take_rotated(dir: &Path, now: i64) -> bool {
+    let was = rotated(dir, now);
+    let _ = std::fs::remove_file(rotated_path(dir));
+    was
 }
 
 pub fn worktree_dir(app: &App, task: &TaskRecord, dir_name: &str) -> PathBuf {
@@ -4295,5 +4344,30 @@ mod tests {
         ] {
             assert!(skill.contains(needle), "skill does not mention {needle}");
         }
+    }
+
+    #[test]
+    fn a_rotation_note_is_taken_once_and_goes_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(marker_dir(dir.path())).unwrap();
+        assert!(!rotated(dir.path(), 1000));
+        mark_rotated(dir.path(), 1000).unwrap();
+        assert!(rotated(dir.path(), 1000 + 600));
+        assert!(!rotated(dir.path(), 1000 + 601));
+        assert!(take_rotated(dir.path(), 1100));
+        assert!(!take_rotated(dir.path(), 1100));
+        // Stale, it is removed all the same and says nothing.
+        mark_rotated(dir.path(), 1000).unwrap();
+        assert!(!take_rotated(dir.path(), 9000));
+        assert!(!rotated(dir.path(), 1000));
+    }
+
+    #[test]
+    fn the_builtin_skill_documents_state_notes_and_wake_messages() {
+        assert!(SKILL.contains("notes/STATE.md"));
+        assert!(SKILL.contains("wake: check your queue"));
+        assert!(SKILL.contains(ROTATED_LINE));
+        // As the timers send it.
+        assert!(SKILL.contains(crate::wake::WAKE_TEXT));
     }
 }
