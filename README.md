@@ -2131,6 +2131,81 @@ into tasks.
 | `plete cd` | `plete exec` (subshell) or `plete cd` via init-shell |
 | `plete cd --print` | `plete path` |
 
+## What's new in v0.21
+
+Standing agents: a long-running task with no repo can now be sent watch events
+by rule, read everything without being able to change it, be woken on a timer,
+and be rotated onto a fresh session when its context has grown old. The recipe
+is in [Standing agents](#standing-agents).
+
+### Watch rules
+
+- **Rules to any task.** `action = { task = "slug" }` (or `"task:<slug>"`; the
+  older `manager:<slug>` is the same action) sends the event to the active task
+  of that slug, of any profile. With no active task of that slug it goes to the
+  assistant, as before.
+- **`authors` and `reasons` filters** on a rule: lists of case-insensitive `*`
+  globs, empty meaning any. An author is looked up with one `gh` call per PR,
+  once ever (cached in `$PLETE_HOME/watch-authors.json`), and only when an
+  `authors` rule comes to the event.
+
+### Reading across tasks
+
+- **`plete.read`** is a new capability, never given by default: a task that
+  holds it may read every task, report, PR and project (`plete task
+  ls|tree|show|last|path|prs`, `plete show`, `plete projects ls`), not only
+  those below it. Anything that changes something still reaches only the
+  task's own subtree. `plete agents` marks such a profile `[reads everything]`.
+
+### Wake-ups and rotation
+
+- **Timed wake-ups.** `wake = "15m"` in a profile, `plete task new --wake 15m`
+  or `plete task wake <task> 15m|off`: when the task has sat idle that long,
+  `plete watch` sends it `wake: check your queue`. It never stacks and never
+  wakes a paused or stopped task (a budget-paused one included, so a standing
+  agent wants `budget_mode = "off"`).
+- **Session rotation.** `rotate = { turns = 200, hours = 6 }` in a profile: once
+  the session is that old, and the agent is idle, `plete watch` ends it and
+  starts a fresh one in the same task, told to read `notes/STATE.md` first.
+  That file is the convention that carries a task across a rotation.
+
+### Config keys and deprecations
+
+| Key | Change |
+|---|---|
+| `[[assistant.rules]]` `action = { task = "slug" }` / `"task:<slug>"` | new (`manager:<slug>` still works, same action) |
+| `[[assistant.rules]]` `authors`, `reasons` | new: lists of `*` globs |
+| profile frontmatter `wake` | new: `"15m"`; `--wake` on `plete task new` wins |
+| profile frontmatter `rotate` | new: `{ turns = 200, hours = 6 }` |
+| `[tasks] min_wake` | new: shortest wake interval, default `"1m"` |
+| capability `plete.read` | new, by name only |
+
+No key is deprecated in v0.21. The v0.17 deprecations (`plete manager ...`,
+`[managers]`, `[permissions.manager]`, `[models] manager`, `manager.*`
+capabilities) are still read and still print their deprecation line.
+
+Also in v0.21: the apt package build no longer fails for want of `apt-utils`
+(#170); this affects the release pipeline only. No dependency updates were
+merged since v0.20.
+
+**Upgrading to v0.21.0:** the index moves from **schema v20 to v21** the first
+time any v0.21 command opens it (v21 adds the wake and per-session turn
+columns, empty). plete first copies the index to
+`$PLETE_HOME/backups/index-v<old>-<unix time>.db`, named for the version it was
+(v20 from v0.19 or v0.20). **Builds older than v0.21 refuse the index
+afterwards**, so upgrade every plete you run at once, the one `plete watch`
+runs included.
+
+After upgrading:
+
+1. **`brew upgrade plete`** (`sudo apt upgrade plete` on Debian and Ubuntu).
+2. **Restart agents** with `plete task restart <slug>`, the assistant
+   included, so they get the new skills and settings.
+3. **Install the watcher for wake-ups:** `plete watch install`. Wake-ups and
+   rotation are sent by `plete watch`; without it running they never fire.
+4. **To run a standing agent,** follow the recipe in
+   [Standing agents](#standing-agents).
+
 ## What's new in v0.20
 
 Each task's tag in the TUI now shows the agent profile it was started as, in
