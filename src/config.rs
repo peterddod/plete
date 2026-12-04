@@ -942,6 +942,13 @@ pub struct PermissionsConfig {
     /// manager committing and pushing too (default: off).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guards: Option<bool>,
+
+    /// Whether agents may force-push their own branches (default: true).
+    /// With `guards`, false denies every force push too; whichever it is,
+    /// a push to a default branch, `--mirror`, `--all`, merges and
+    /// repository settings stay denied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force_push: Option<bool>,
 }
 
 impl PermissionsConfig {
@@ -959,6 +966,10 @@ impl PermissionsConfig {
 
     pub fn guards(&self) -> bool {
         self.guards.unwrap_or(false)
+    }
+
+    pub fn force_push(&self) -> bool {
+        self.force_push.unwrap_or(true)
     }
 }
 

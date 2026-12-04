@@ -262,6 +262,17 @@ const ALWAYS_DENY: &[&str] = &[
     "gh api * --method=DELETE",
 ];
 
+/// The part of [`ALWAYS_DENY`] that is force-pushing, which `[permissions]
+/// force_push = true` (the default) lets through. A force push to a default
+/// branch stays denied by the per-branch patterns of [`denied_commands`].
+const FORCE_DENY: &[&str] = &[
+    "git push --force",
+    "git push * --force",
+    "git push -f",
+    "git push * -f",
+    "git push * +*",
+];
+
 /// `gh` commands that only read, pre-approved for tasks, managers and the
 /// assistant.
 pub const GH_READ_ONLY: &[&str] = &[
@@ -1268,9 +1279,16 @@ fn most_used_branches(indexed: impl Iterator<Item = String>) -> Vec<String> {
 }
 
 /// What `[permissions] guards` denies every agent plete launches:
-/// [`ALWAYS_DENY`], and pushing to any of `branches`.
-pub fn denied_commands(branches: &[String]) -> Vec<String> {
-    let mut deny: Vec<String> = ALWAYS_DENY.iter().map(|d| d.to_string()).collect();
+/// [`ALWAYS_DENY`], and pushing to any of `branches`. With `force_push`
+/// (`[permissions] force_push`) only the force-push patterns of
+/// [`FORCE_DENY`] are left out: pushes to `branches`, merges, mirrors and
+/// repository settings stay denied.
+pub fn denied_commands(branches: &[String], force_push: bool) -> Vec<String> {
+    let mut deny: Vec<String> = ALWAYS_DENY
+        .iter()
+        .filter(|d| !(force_push && FORCE_DENY.contains(d)))
+        .map(|d| d.to_string())
+        .collect();
     for branch in branches {
         for pattern in [
             format!("git push * {branch}"),
@@ -1301,7 +1319,7 @@ fn withheld_externals<'a>(held: &'a [&str]) -> impl Iterator<Item = &'static str
 pub fn task_deny(app: &App, task: &TaskRecord) -> Result<Vec<String>> {
     let guards = app.config.permissions.guards();
     let mut deny = if guards {
-        denied_commands(&default_branches(app)?)
+        denied_commands(&default_branches(app)?, app.config.permissions.force_push())
     } else {
         Vec::new()
     };
@@ -1320,7 +1338,11 @@ pub fn task_deny(app: &App, task: &TaskRecord) -> Result<Vec<String>> {
 /// `[permissions] guards`. A lint, as [`ALWAYS_DENY`] is.
 pub fn review_deny(app: &App, review: &ReviewRecord) -> Result<Vec<String>> {
     if app.config.review.read_only() {
-        let mut deny = node_deny(&[], &default_branches(app)?);
+        let mut deny = node_deny(
+            &[],
+            &default_branches(app)?,
+            app.config.permissions.force_push(),
+        );
         for command in REVIEW_DENY {
             if !deny.iter().any(|d| d == command) {
                 deny.push(command.to_string());
@@ -1329,7 +1351,7 @@ pub fn review_deny(app: &App, review: &ReviewRecord) -> Result<Vec<String>> {
         return Ok(deny);
     }
     let mut deny = if app.config.permissions.guards() {
-        denied_commands(&default_branches(app)?)
+        denied_commands(&default_branches(app)?, app.config.permissions.force_push())
     } else {
         Vec::new()
     };
@@ -1357,8 +1379,8 @@ fn requester_caller(app: &App, review: &ReviewRecord) -> Result<Option<Caller>> 
     Ok(app.db.get_task(id)?.map(|task| classify(Some(&task))))
 }
 
-fn node_deny(held: &[&str], branches: &[String]) -> Vec<String> {
-    let mut deny = denied_commands(branches);
+fn node_deny(held: &[&str], branches: &[String], force_push: bool) -> Vec<String> {
+    let mut deny = denied_commands(branches, force_push);
     add_withheld(&mut deny, held);
     deny
 }
@@ -3747,9 +3769,9 @@ mod tests {
     fn every_gated_agent_is_denied_force_push_and_merge() {
         let every: Vec<&str> = CAPABILITIES.iter().map(|c| c.name).collect();
         for deny in [
-            denied_commands(&main_master()),
-            node_deny(&[], &main_master()),
-            node_deny(&every, &main_master()),
+            denied_commands(&main_master(), false),
+            node_deny(&[], &main_master(), false),
+            node_deny(&every, &main_master(), false),
         ] {
             for always in ALWAYS_DENY {
                 assert!(deny.contains(&always.to_string()), "{always}: {deny:?}");
@@ -3762,18 +3784,141 @@ mod tests {
         }
     }
 
+    /// The deny list as it was before `force_push` existed.
+    fn old_denied(branches: &[String]) -> Vec<String> {
+        let mut deny: Vec<String> = ALWAYS_DENY.iter().map(|d| d.to_string()).collect();
+        for branch in branches {
+            for pattern in [
+                format!("git push * {branch}"),
+                format!("git push * *:{branch}"),
+                format!("git push * *heads/{branch}"),
+            ] {
+                if !deny.contains(&pattern) {
+                    deny.push(pattern);
+                }
+            }
+        }
+        deny
+    }
+
+    #[test]
+    fn force_push_allowed_drops_only_the_force_patterns() {
+        let deny = denied_commands(&main_master(), true);
+        for force in FORCE_DENY {
+            assert!(!deny.contains(&force.to_string()), "{force}");
+        }
+        // Everything else stays, byte for byte and in order.
+        let rest: Vec<String> = old_denied(&main_master())
+            .into_iter()
+            .filter(|d| !FORCE_DENY.contains(&d.as_str()))
+            .collect();
+        assert_eq!(deny, rest);
+        for kept in [
+            "git push --mirror",
+            "git push * --mirror",
+            "git push --all",
+            "git push * --all",
+            "git push --branches",
+            "gh pr merge",
+            "gh api *pulls/*/merge",
+            "curl *pulls/*/merge",
+            "gh repo edit",
+            "gh secret",
+            "gh api -X DELETE",
+            "gh api --method=DELETE",
+        ] {
+            assert!(deny.contains(&kept.to_string()), "{kept}");
+        }
+        // A force push to a default branch is still matched by its branch.
+        for branch in ["main", "master"] {
+            for pattern in [
+                format!("git push * {branch}"),
+                format!("git push * *:{branch}"),
+                format!("git push * *heads/{branch}"),
+            ] {
+                assert!(deny.contains(&pattern), "{pattern}");
+            }
+        }
+    }
+
+    #[test]
+    fn force_push_denied_leaves_the_old_list_unchanged() {
+        assert_eq!(
+            denied_commands(&main_master(), false),
+            old_denied(&main_master())
+        );
+        assert_eq!(node_deny(&[], &main_master(), false)[..5], ALWAYS_DENY[..5]);
+    }
+
+    #[test]
+    fn the_switch_reaches_task_assistant_review_and_manager_lists() {
+        let (_dir, mut app, w) = tree();
+        app.config.permissions.guards = Some(true);
+        for (force_push, denies_force) in [(None, false), (Some(true), false), (Some(false), true)]
+        {
+            app.config.permissions.force_push = force_push;
+            let deny = task_deny(&app, &w).unwrap();
+            assert_eq!(deny.contains(&"git push --force".to_string()), denies_force);
+            assert!(deny.contains(&"git push * main".to_string()));
+            let branches = default_branches(&app).unwrap();
+            let guards = app.config.permissions.guards();
+            let fp = app.config.permissions.force_push();
+            let assistant = crate::runtime::assistant_hooks(
+                "plete".into(),
+                &app.config.assistant,
+                guards,
+                fp,
+                &branches,
+                "id",
+                false,
+            );
+            assert_eq!(
+                assistant.deny.contains(&"git push --force".to_string()),
+                denies_force
+            );
+            let manager = crate::setup::agent::hooks(
+                "plete".into(),
+                "t",
+                std::path::Path::new("/h"),
+                &[],
+                guards,
+                fp,
+                &branches,
+                false,
+            );
+            assert_eq!(
+                manager.deny.contains(&"git push --force".to_string()),
+                denies_force
+            );
+            // A read-only review denies every push either way.
+            app.config.review.read_only = Some(true);
+            let review = ReviewRecord::new("rv".into(), "api-7".into(), "github.com/a/api", 7, 0);
+            let deny = review_deny(&app, &review).unwrap();
+            assert!(deny.contains(&"git push".to_string()));
+            assert_eq!(deny.contains(&"git push --force".to_string()), denies_force);
+            app.config.review.read_only = None;
+        }
+        // Without guards nothing is denied, whatever the switch says.
+        app.config.permissions.guards = None;
+        app.config.permissions.force_push = Some(false);
+        let deny = task_deny(&app, &w).unwrap();
+        assert!(!deny.contains(&"git push --force".to_string()));
+        assert!(!deny.contains(&"git push * main".to_string()));
+        assert!(crate::config::PermissionsConfig::default().force_push());
+    }
+
     #[test]
     fn comment_and_review_are_denied_unless_held() {
-        let deny = node_deny(&[], &main_master());
+        let deny = node_deny(&[], &main_master(), false);
         for external in ["gh pr comment", "gh issue comment", "gh pr review"] {
             assert!(deny.contains(&external.to_string()), "{external}");
         }
-        let deny = node_deny(&["pr.comment"], &main_master());
+        let deny = node_deny(&["pr.comment"], &main_master(), false);
         assert!(!deny.contains(&"gh pr comment".to_string()));
         assert!(!deny.contains(&"gh issue comment".to_string()));
         assert!(deny.contains(&"gh pr review".to_string()));
         // The assistant is never denied them: it asks the user at the prompt.
-        assert!(!denied_commands(&main_master())
+        assert!(!denied_commands(&main_master(), false)
             .iter()
             .any(|d| d.contains("comment") || d.contains("review")));
         // Held, the assistant runs them without asking.
@@ -3797,7 +3942,7 @@ mod tests {
         let every: Vec<String> = CAPABILITIES.iter().map(|c| c.name.to_string()).collect();
         let mut allowed = allowed_commands(&every);
         allowed.extend(GH_READ_ONLY.iter().map(|c| c.to_string()));
-        let denied = denied_commands(&main_master());
+        let denied = denied_commands(&main_master(), false);
         for a in &allowed {
             assert!(!denied.contains(a), "{a}");
             assert!(
@@ -3807,7 +3952,7 @@ mod tests {
         }
         // A worker's pushes under `push = "branches"`, bare, against what
         // every task is denied; a manager is never given them.
-        let denied = denied_commands(&main_master());
+        let denied = denied_commands(&main_master(), false);
         for a in PUSH_ALLOW {
             assert!(
                 !denied.iter().any(|d| claude_match(d, a)),
@@ -3888,8 +4033,15 @@ mod tests {
 
         // `guards` puts the shared deny back, for the top-level task too.
         app.config.permissions.guards = Some(true);
+        app.config.permissions.force_push = Some(false);
         let top_deny = task_deny(&app, &top).unwrap();
-        assert_eq!(top_deny, denied_commands(&default_branches(&app).unwrap()));
+        assert_eq!(
+            top_deny,
+            denied_commands(
+                &default_branches(&app).unwrap(),
+                app.config.permissions.force_push()
+            )
+        );
         for denied in ["git push --force", "gh pr merge", "git push * develop"] {
             assert!(top_deny.contains(&denied.to_string()), "{denied}");
         }
@@ -3955,7 +4107,7 @@ mod tests {
 
     #[test]
     fn the_deny_list_stops_force_pushes_and_merges_but_not_work() {
-        let deny = node_deny(&[], &main_master());
+        let deny = node_deny(&[], &main_master(), false);
         let denied = |command: &str| deny.iter().any(|d| claude_match(d, command));
         for command in [
             "git push --force",
@@ -4238,6 +4390,7 @@ mod tests {
                 "plete".into(),
                 &app.config.assistant,
                 false,
+                true,
                 &[],
                 "id",
                 false,
@@ -4417,6 +4570,7 @@ mod tests {
     fn a_read_only_review_agent_is_denied_what_a_worker_without_a_grant_is() {
         let (_dir, mut app, _w) = tree();
         app.config.review.read_only = Some(true);
+        app.config.permissions.force_push = Some(false);
         let Caller::Review(review) = review_of(None) else {
             unreachable!()
         };

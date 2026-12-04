@@ -847,6 +847,7 @@ pub fn assistant_hooks(
     exe: std::path::PathBuf,
     settings: &AssistantConfig,
     guards: bool,
+    force_push: bool,
     branches: &[String],
     task_id: &str,
     wake: bool,
@@ -858,7 +859,7 @@ pub fn assistant_hooks(
         task_id: task_id.to_string(),
         allow,
         deny: if guards {
-            permissions::denied_commands(branches)
+            permissions::denied_commands(branches, force_push)
         } else {
             Vec::new()
         },
@@ -1267,6 +1268,7 @@ mod tests {
             "/bin/plete".into(),
             &settings,
             true,
+            false,
             &["main".into()],
             "a",
             true,
@@ -1378,7 +1380,13 @@ mod tests {
         }
         app.config.permissions.guards = Some(true);
         let hooks = task_hooks(&app, &worker, claude, "/bin/plete".into()).unwrap();
+        // Force pushes are allowed by default; a push to a default branch is not.
+        assert!(!hooks.deny.contains(&"git push --force".to_string()));
+        assert!(hooks.deny.contains(&"git push * main".to_string()));
+        app.config.permissions.force_push = Some(false);
+        let hooks = task_hooks(&app, &worker, claude, "/bin/plete".into()).unwrap();
         assert!(hooks.deny.contains(&"git push --force".to_string()));
+        app.config.permissions.force_push = None;
         app.config.permissions.guards = None;
         app.config.permissions.push = None;
         // `auto` from the config: no deny on `gh pr ready`.
@@ -1427,6 +1435,7 @@ mod tests {
             "/bin/plete".into(),
             &settings,
             false,
+            false,
             &["main".into()],
             "a",
             true,
@@ -1436,6 +1445,7 @@ mod tests {
             "/bin/plete".into(),
             &settings,
             true,
+            false,
             &["main".into()],
             "a",
             true,
@@ -1486,6 +1496,7 @@ mod tests {
             "/bin/plete".into(),
             &settings,
             true,
+            false,
             &["main".into()],
             "a",
             true,
@@ -1510,6 +1521,7 @@ mod tests {
             "/bin/plete".into(),
             &settings,
             true,
+            false,
             &["main".into()],
             "a",
             true,
@@ -1547,7 +1559,7 @@ mod tests {
             push: None,
         };
         let exe = format!("/{}/plete", "d".repeat(200));
-        let hooks = assistant_hooks(exe.into(), &settings, true, &branches, &task, true);
+        let hooks = assistant_hooks(exe.into(), &settings, true, false, &branches, &task, true);
         let claude = &crate::harness::claude::ClaudeCode;
         let args = hook_args(home.path(), claude, &hooks, &session, &[]).unwrap();
         let path = settings_dir(home.path(), &task).join(format!("{session}.json"));
@@ -1580,6 +1592,7 @@ mod tests {
             "/bin/plete".into(),
             &settings,
             true,
+            false,
             &["main".into()],
             &task,
             true,
@@ -1621,6 +1634,7 @@ mod tests {
             "/bin/plete".into(),
             &settings,
             true,
+            false,
             &["main".into()],
             &task,
             true,

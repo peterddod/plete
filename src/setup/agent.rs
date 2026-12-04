@@ -205,6 +205,7 @@ pub fn hooks(
     home: &Path,
     home_entries: &[String],
     guards: bool,
+    force_push: bool,
     branches: &[String],
     wake: bool,
 ) -> HookSetup {
@@ -214,7 +215,7 @@ pub fn hooks(
         .collect();
     allow.push(format!("{PRODUCT} setup status"));
     let mut deny = if guards {
-        permissions::denied_commands(branches)
+        permissions::denied_commands(branches, force_push)
     } else {
         Vec::new()
     };
@@ -390,6 +391,7 @@ fn start(app: &App, task: &TaskRecord, spec: AgentSpec, new: bool) -> Result<run
         &app.home,
         &home_entries(&app.home),
         app.config.permissions.guards(),
+        app.config.permissions.force_push(),
         &permissions::default_branches(app)?,
         runtime::wake(app, spec.harness),
     );
@@ -569,6 +571,7 @@ mod tests {
             home,
             &entries,
             true,
+            false,
             &["main".to_string()],
             false,
         );
@@ -578,6 +581,7 @@ mod tests {
             "t1",
             home,
             &entries,
+            false,
             false,
             &["main".to_string()],
             false,
