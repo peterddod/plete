@@ -9063,7 +9063,7 @@ action = "manager:api"
     succeeded(&output);
     let stderr = stderr_of(&output);
     assert!(
-        stderr.contains("5 new GitHub events: 3 to manager api, 2 notified"),
+        stderr.contains("5 new GitHub events: 2 notified, 3 to task api"),
         "{stderr}"
     );
     // Nothing started: neither the assistant nor a second api.
@@ -9102,19 +9102,19 @@ action = "manager:api"
 
     let events = watch_events(&lab.home());
     assert_eq!(events.len(), 5);
-    let to_api: Vec<&serde_json::Value> =
-        events.iter().filter(|e| e["to"] == "manager api").collect();
+    let to_api: Vec<&serde_json::Value> = events.iter().filter(|e| e["to"] == "task api").collect();
     assert_eq!(to_api.len(), 3, "{events:?}");
     let notes = notes_once(&notifier, |n| n.len() >= 2);
     assert_eq!(notes.len(), 2, "{notes:?}");
 }
 
-/// A rule whose slug names no active manager — none at all, one archived,
-/// a worker, or a manager only by the name it was given — hands its events
-/// to the assistant, saying so, as a task's rule does with a PR no task has.
+/// A rule whose slug names no active task — none at all, one archived, or a
+/// task only by the name it was given — hands its events to the assistant,
+/// saying so, as a task's rule does with a PR no task has. A worker is a
+/// task like any other, and is handed its events.
 #[cfg(unix)]
 #[test]
-fn a_rule_for_a_missing_or_archived_manager_goes_to_the_assistant() {
+fn a_rule_for_a_missing_or_archived_task_goes_to_the_assistant() {
     let lab = StoreLab::new();
     // Today's push delivery, as `[assistant] push = true` keeps it.
     std::fs::write(
@@ -9183,13 +9183,13 @@ action = "manager:Fe API"
     succeeded(&output);
     let stderr = stderr_of(&output);
     assert!(
-        stderr.contains("5 new GitHub events: 5 to the assistant"),
+        stderr.contains("5 new GitHub events: 1 to task w, 4 to the assistant"),
         "{stderr}"
     );
-    for slug in ["gone", "old", "w", "Fe API"] {
+    for slug in ["gone", "old", "Fe API"] {
         assert!(
             stderr.contains(&format!(
-                "a rule names manager:{slug}, and no active manager has that slug; \
+                "a rule names task:{slug}, and no active task has that slug; \
                  handing its events to the assistant"
             )),
             "{slug}: {stderr}"
@@ -9197,15 +9197,22 @@ action = "manager:Fe API"
     }
     let events = watch_events(&lab.home());
     assert_eq!(events.len(), 5);
+    let to_w: Vec<_> = events.iter().filter(|e| e["to"] == "task w").collect();
+    assert_eq!(to_w.len(), 1, "{events:?}");
     assert!(
-        events.iter().all(|e| e["to"] == "the assistant"),
+        events
+            .iter()
+            .all(|e| e["to"] == "the assistant" || e["to"] == "task w"),
         "{events:?}"
     );
     let inbox = read(&lab.home().join("assistant/.plete/inbox.jsonl"));
-    assert_eq!(inbox.matches("<github-event").count(), 5, "{inbox}");
-    // No manager or worker was handed anything.
+    assert_eq!(inbox.matches("<github-event").count(), 4, "{inbox}");
+    // The worker has its one event waiting, with no server to type it in.
+    let w_inbox = read(&lab.home().join("tasks/w/.plete/inbox.jsonl"));
+    assert_eq!(w_inbox.matches("<github-event").count(), 1, "{w_inbox}");
+    // Nothing was typed, and the archived and name-only tasks got nothing.
     assert_eq!(calls("paste-buffer"), typed_before);
-    for slug in ["w", "old", "fe-api"] {
+    for slug in ["old", "fe-api"] {
         let inbox = lab.home().join(format!("tasks/{slug}/.plete/inbox.jsonl"));
         let text = std::fs::read_to_string(&inbox).unwrap_or_default();
         assert!(!text.contains("github-event"), "{slug}: {text}");
@@ -9268,7 +9275,7 @@ action = "assistant"
     let output = poll_five_events(&lab, &gh, &env);
     succeeded(&output);
     let stderr = stderr_of(&output);
-    assert!(stderr.contains("could not tell manager api"), "{stderr}");
+    assert!(stderr.contains("could not tell task api"), "{stderr}");
     assert!(
         stderr.contains("3 to the assistant") && stderr.contains("2 notified"),
         "{stderr}"
@@ -9279,10 +9286,7 @@ action = "assistant"
         .filter(|e| e["to"] == "the assistant")
         .collect();
     assert_eq!(to_assistant.len(), 3, "{events:?}");
-    assert!(
-        events.iter().all(|e| e["to"] != "manager api"),
-        "{events:?}"
-    );
+    assert!(events.iter().all(|e| e["to"] != "task api"), "{events:?}");
     // Once each, in the order they came.
     let inbox = read(&lab.home().join("assistant/.plete/inbox.jsonl"));
     assert_eq!(inbox.matches("<github-event").count(), 3, "{inbox}");
@@ -9355,7 +9359,7 @@ action = "manager:api"
     succeeded(&output);
     let stderr = stderr_of(&output);
     assert!(
-        stderr.contains("5 new GitHub events: 5 to manager api"),
+        stderr.contains("5 new GitHub events: 5 to task api"),
         "{stderr}"
     );
     assert_eq!(lab.start_queue(), [api.as_str()]);

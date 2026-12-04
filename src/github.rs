@@ -1738,13 +1738,15 @@ pub struct MyPr {
     /// GitHub's rollup of the head commit's checks and statuses: `SUCCESS`,
     /// `FAILURE`, `ERROR`, `PENDING` or `EXPECTED`; none without any.
     pub checks: Option<String>,
+    /// Who opened it: the user, as the same query says.
+    pub author: Option<String>,
 }
 
 /// The user's open PRs, most recently updated first, with their checks, in
 /// one query.
 const MY_PRS_QUERY: &str = "query { viewer { pullRequests(states: OPEN, first: 50, \
     orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { number title url \
-    headRefName repository { nameWithOwner } commits(last: 1) { nodes { commit { oid \
+    author { login } headRefName repository { nameWithOwner } commits(last: 1) { nodes { commit { oid \
     statusCheckRollup { state } } } } } } } }";
 
 pub fn my_open_prs(dir: &Path) -> Result<Vec<MyPr>> {
@@ -1772,9 +1774,25 @@ pub fn parse_my_prs(text: &str) -> Result<Vec<MyPr>> {
                 checks: commit["statusCheckRollup"]["state"]
                     .as_str()
                     .map(str::to_string),
+                author: pr["author"]["login"].as_str().map(str::to_string),
             })
         })
         .collect())
+}
+
+/// Who opened pull request or issue `number` of `repo` (`owner/name`).
+pub fn author_of(dir: &Path, repo: &str, number: u64) -> Result<String> {
+    if !valid_repo_name(repo) {
+        bail!("{repo:?} is not a GitHub repository name");
+    }
+    let endpoint = format!("repos/{repo}/issues/{number}");
+    let text = gh_ok(dir, &["api", &endpoint])?;
+    let value: serde_json::Value = serde_json::from_str(&text).context("parse gh api output")?;
+    value["user"]["login"]
+        .as_str()
+        .filter(|login| !login.is_empty())
+        .map(str::to_string)
+        .with_context(|| format!("GitHub names no author of {repo}#{number}"))
 }
 
 /// Where a pull request stands, to tell a merge from a close.
