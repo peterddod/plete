@@ -197,6 +197,23 @@ Split work off into a task under you when a part of it stands on its own:
 - `plete task send <name> "…"` tells it something; `plete report answer
   <id> "…"` answers a question it asks, or `plete report escalate <id>`
   passes it to your parent; `plete report ls` lists those you hold.
+
+## Standing work: `notes/STATE.md` and `wake:` messages
+
+A task that runs for a long time, woken on a timer and rotated to a fresh
+session now and then, keeps one file current so no session starts blind:
+
+- `notes/STATE.md` in this workspace: what you are doing, what you are
+  waiting on, the decisions made and why, and the items still pending. Read it
+  first when a session starts, above all when the context says
+  "You were rotated. Read notes/STATE.md first.", and update it as things
+  change, not only at the end. plete does not read or change it.
+- A message that reads `wake: check your queue` comes from plete on a timer
+  (`wake` in your profile, or `plete task wake`), not from a person. It is
+  not a task: look at what is waiting for you (your messages, the PRs and
+  tasks you watch), act on it, update `notes/STATE.md`, and stop. With
+  nothing waiting, say so briefly and stop; the next one comes when the
+  interval has passed.
 "#;
 
 /// Why the setup agent's home is no task to act on.
@@ -4343,5 +4360,14 @@ mod tests {
         mark_rotated(dir.path(), 1000).unwrap();
         assert!(!take_rotated(dir.path(), 9000));
         assert!(!rotated(dir.path(), 1000));
+    }
+
+    #[test]
+    fn the_builtin_skill_documents_state_notes_and_wake_messages() {
+        assert!(SKILL.contains("notes/STATE.md"));
+        assert!(SKILL.contains("wake: check your queue"));
+        assert!(SKILL.contains(ROTATED_LINE));
+        // As the timers send it.
+        assert!(SKILL.contains(crate::wake::WAKE_TEXT));
     }
 }

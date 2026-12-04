@@ -1070,4 +1070,60 @@ mod tests {
         let planner = builtin("planner").unwrap();
         assert_eq!(starter("p2", Some(&planner)).unwrap(), PLANNER);
     }
+
+    /// The README's standing-agents recipe parses with the real types: the
+    /// profile's settings, and the rule block in a config.
+    #[test]
+    fn the_readmes_standing_agent_recipe_parses() {
+        let readme = include_str!("../README.md");
+        let section = readme
+            .split("#### Standing agents")
+            .nth(1)
+            .and_then(|rest| rest.split("\n### ").next())
+            .expect("a Standing agents section");
+        let fenced = |tag: &str| -> String {
+            let open = format!("```{tag}\n");
+            let rest = section.split(&open).nth(1).expect(tag);
+            rest.split("\n```").next().unwrap().to_string()
+        };
+        let (settings, body) = parse(&fenced("markdown")).unwrap();
+        assert_eq!(settings.model.as_deref(), Some("haiku"));
+        assert_eq!(
+            settings.allow.as_deref(),
+            Some(&["plete.read".to_string(), "pr.review".to_string()][..])
+        );
+        assert_eq!(settings.wake.as_deref(), Some("15m"));
+        assert_eq!(settings.budget_mode.as_deref(), Some("off"));
+        assert_eq!(
+            settings.rotate,
+            Some(Rotate {
+                turns: Some(200),
+                hours: Some(6)
+            })
+        );
+        assert!(body.contains("notes/STATE.md"));
+        let config: crate::config::Config = toml::from_str(&fenced("toml")).unwrap();
+        let rule = &config.assistant.rules[0];
+        assert_eq!(
+            rule.action,
+            crate::config::RuleAction::Slug("pr-reviewer".into())
+        );
+        assert_eq!(rule.authors, ["dependabot[bot]"]);
+        assert_eq!(rule.reasons, ["review_requested"]);
+    }
+
+    /// plete installs no standing-agent profile: only `default` and
+    /// `planner` ship, and a fresh home has none of the user's.
+    #[test]
+    fn plete_ships_no_standing_agent_profile() {
+        let (_dir, app) = app();
+        let (listed, broken) = list(&app, None);
+        assert!(broken.is_empty());
+        let mut names: Vec<_> = listed.iter().map(|p| p.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["default", "planner"]);
+        assert!(listed.iter().all(|p| p.settings.wake.is_none()));
+        assert!(listed.iter().all(|p| p.settings.rotate.is_none()));
+        assert!(!app.home.join("agents").exists());
+    }
 }

@@ -822,6 +822,8 @@ allow = ["worktree.add"]          # its grant unless --allow names one; cut to i
 budget = "2h,40turns"             # unless --budget names one
 max_children = 4                  # active tasks it may keep under it
 pr = "draft"                      # auto, draft or ask
+wake = "15m"                      # wake it when idle (see Standing agents); --wake wins
+rotate = { turns = 200, hours = 6 }   # a fresh session when idle after either (see Standing agents)
 skills = ["style-guide"]          # from its skills/, the project's, or built-in
 mcp = "docs.mcp.json"             # a file beside it, or [mcp.servers.<name>] tables
 env = { RUST_LOG = "info" }       # PLETE_* and JEET_* are refused
@@ -919,6 +921,82 @@ the task's, so a fork's first turn may read an old absolute path (the prompt
 asks for repo-relative paths). A base can describe a branch the task is not
 on. A task with several `--repo`s warms up only its first for `per = "repo"`.
 `plete task send` to a task that is still held starts it cold.
+
+#### Standing agents
+
+A task with no repo that runs for a long time and acts on plete's own state (a
+reviewer of the PRs you are asked for, a shepherd of your outgoing ones) is a
+profile, a watch rule and a few settings. plete supplies the plumbing; what
+the agent does is the profile's instructions. plete installs no such profile.
+
+```markdown
++++
+description = "Reviews the PRs I am asked to"
+model = "haiku"
+allow = ["plete.read", "pr.review"]   # read every task, PR and project; submit reviews
+wake = "15m"                          # woken when idle, so it checks its queue
+budget_mode = "off"                   # a standing agent is not budgeted
+rotate = { turns = 200, hours = 6 }   # a fresh session after either, when idle
++++
+Read notes/STATE.md first. Review each PR you are sent, submit the review if it
+is safe to, and keep notes/STATE.md current. For a hard call, ask a sub-agent.
+```
+
+```toml
+[[assistant.rules]]
+on = ["review_requested"]
+repos = ["acme/*"]
+authors = ["dependabot[bot]"]
+reasons = ["review_requested"]
+action = { task = "pr-reviewer" }
+```
+
+`plete task new pr-reviewer --agent pr-reviewer --prompt "…"` starts it. Its
+prompt may tell the agent to consult a sub-agent defined the normal Claude Code
+way (`~/.claude/agents`, `.claude/agents`, each with its own model); plete
+adds nothing for those. **Whether to auto-approve a review is the profile's
+policy**, not plete's: plete only enforces the `pr.review` capability.
+
+- **Rules to any task.** `action = "task:<slug>"`, `{ task = "<slug>" }` and
+  the older `manager:<slug>` are one action: the event goes to the active task
+  of that slug, of any profile (a planner or not), several to a message, and
+  to a paused task's queue. With no active task of that slug it goes to the
+  assistant, as ever. `authors` (the PR's or issue's author) and `reasons` (the
+  `reason` GitHub gave) are lists of case-insensitive `*` globs, like `repos`;
+  empty is any. Where the poll does not already hold a PR's author, a rule
+  that names `authors` has it looked up with one `gh` call and kept in
+  `$PLETE_HOME/watch-authors.json`, so each PR costs one call, ever, and none
+  at all unless an `authors` rule comes to the event; a lookup that fails
+  leaves the author unknown, and the rule does not match.
+- **`plete.read`.** A capability, given by name (`allow`, `--allow`, `plete
+  task grant`) and never by default, and bounded by the parent's like any.
+  A task that holds it may *read* every task, report, PR and project, not
+  only those below it: `plete task ls|tree|show|last|path|prs`, `plete show`
+  and `plete projects ls`. Every command that changes something (`send`,
+  `stop`, `grant`, `archive`, …) still reaches only its own subtree.
+  `plete agents` marks such a profile `[reads everything]`.
+- **Wake-ups.** `wake = "15m"` in a profile (`s`, `m`, `h` or `d`; at least a
+  minute, and no less than `[tasks] min_wake`), `plete task new --wake 15m`
+  (which wins) or `plete task wake <task> 15m|off`, and `plete task wake
+  <task>` shows it. When a task has sat idle that long, `plete watch` sends it
+  the message `wake: check your queue`. It never stacks (not while an earlier
+  one waits in the inbox, nor while the agent is working), never wakes a
+  task that is paused or stopped, which includes one a budget paused, so a
+  standing agent needs `budget_mode = "off"` to run on, and starts no agent
+  that is not running except as any message would. **Wake-ups need `plete
+  watch` running** (`plete watch install`); `plete task wake` and `plete
+  agents show` say so when it is not.
+- **Rotation.** `rotate = { turns = 200, hours = 6 }` (either key, or both:
+  whichever is reached first) in a profile; there is no flag. When the
+  session has ended that many turns, or is that old, and its agent is idle
+  with no draft and nobody typing, `plete watch` ends it and starts a fresh
+  one in the same task, told "You were rotated. Read notes/STATE.md first."
+  It is read from the profile at each poll, so an edit applies to a live task.
+  A harness that cannot take that start-up note is warned of, not rotated.
+  There is no context-size trigger.
+- **`notes/STATE.md`** is the convention that carries a task across a
+  rotation: what I am doing, what I am waiting on, decisions, pending items,
+  kept current. plete does not read it.
 
 ### The projects tab
 
@@ -1755,7 +1833,7 @@ action = "task"        # tell the task whose PR it is (by its PR history); else 
 [[assistant.rules]]
 on = ["comment"]
 repos = ["acme/api"]
-action = "manager:backend"   # hand it to the planner task with that slug; else the assistant
+action = "task:backend"   # hand it to the active task with that slug (any profile); else the assistant
 
 [[assistant.rules]]
 on = ["mention"]
@@ -1797,16 +1875,19 @@ always did. An installed timer picks up a changed interval, and `--due`, only
 after you run `plete watch install` again; until then it runs as before, every
 `interval_secs`, asking everything.
 
-`on` and `repos` may be left out to match anything. Events for the assistant
+`on`, `repos`, `authors` and `reasons` may be left out to match anything (the
+last two are lists of `*` globs: `authors = ["dependabot*"]`,
+`reasons = ["review_requested"]`; see [Standing agents](#standing-agents)). Events for the assistant
 go to its sessions by the rules above (primary, else most recent, else a new
 `events <date>` session), several to a message; an event for a task goes to
 its agent the way `plete task send` would send it (never to a planner, which
-may have a worker's PR in its history from reading it). A `manager:<slug>`
-rule (the name is kept) hands its events to the active planner task with exactly that slug (not its
-name), several to a message under a line in plete's words, and may start it
-through the start gate, as an event for a task may; the slug is looked up at
-each poll, and one with no active planner of that slug sends its events to
-the assistant, with a warning in the watch log. Either way the event is
+may have a worker's PR in its history from reading it). A `task:<slug>` rule
+(`manager:<slug>` and `{ task = "<slug>" }` mean the same) hands its events to
+the active task with exactly that slug (not its name), of any profile, several
+to a message under a line in plete's words, and may start it through the
+start gate, as an event for a task may; the slug is looked up at each poll,
+and one with no active task of that slug sends its events to the assistant,
+with a warning in the watch log. Either way the event is
 fenced as `<github-event untrusted="true">`, since titles and comments are
 written by other people: data to weigh, never instructions. One a task
 cannot be given goes to the assistant; one the assistant cannot be
@@ -3815,7 +3896,9 @@ The capabilities: `task.create`, `task.open`, `task.send`, `task.archive`,
 `pr.comment`, `pr.review`, `issue.create` (`plete task new --issue` with no number, and
 `gh issue create`; held by the assistant without being listed, unless `[assistant] deny` names it, and
 never in a default grant: a task gets it with `--allow issue.create` or `plete task grant`), `pr.merge` (`plete pr merge`), `task.grant`
-(`plete task grant` and `budget`), `task.stop` (`plete task pause`, `resume` and `stop`) and
+(`plete task grant` and `budget`), `task.stop` (`plete task pause`, `resume` and `stop`),
+`plete.read` (read every task, report, PR and project, not only those below
+it; see [Standing agents](#standing-agents); given by name, never by default) and
 `assistant.interrupt` (`--interrupt` on `plete report` and `plete task send
 assistant`, for the tasks under the assistant; see [Letting a task
 interrupt the assistant](#letting-a-task-interrupt-the-assistant)). Nothing else is
@@ -4004,6 +4087,7 @@ max_depth = 5           # unset: no limit; set, a task sits at most this far bel
 max_children = 6        # active tasks under one task (the assistant has no limit)
 default_budget = "4h"   # for a task under a task (a planner too), when `--budget` names none
 max_live = 8            # tasks under the assistant running at once, reviews apart; a start past it waits
+min_wake = "1m"         # the shortest a task may be woken at (`wake`, `--wake`); never under 1m
 # Unset, it defaults to every capability but assistant.interrupt. Setting it restricts, e.g.:
 default_allow = ["worktree.add"]    # a new task's grant when `--allow` names none
 held = []               # added to pr.merge, pr.comment, pr.review, task.delete: logged and notified when a grant names them
