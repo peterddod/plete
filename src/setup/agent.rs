@@ -199,6 +199,7 @@ fn create_record(app: &App) -> Result<TaskRecord> {
 /// harness, git and shell files. It is denied `denied_commands` too under
 /// `[permissions] guards`. Like all of plete's rules, a lint: the
 /// real control is that only the user's terminal applies.
+#[allow(clippy::too_many_arguments)]
 pub fn hooks(
     exe: PathBuf,
     task_id: &str,
