@@ -372,6 +372,17 @@ fn handle_hook(
         return Ok(());
     };
     let ctx = hook_ctx(app, &task_dir, &task_id, launched_for, &hook, now)?;
+    // The user typing into the task's pane is the user taking an interest:
+    // what it says to them notifies from now on, unless they said not.
+    if let Some(task) = &ctx.task {
+        if user_prompt(&hook, || {
+            crate::tmux::attached(&crate::runtime::session_name(task))
+        }) {
+            if let Err(e) = ctx.app.db.default_task_notify_on(&task.id) {
+                eprintln!("plete task-hook {event}: {e:#}");
+            }
+        }
+    }
 
     if let (Some(EventKind::SessionStarted(_)), app) = (&hook.kind, &ctx.app) {
         // A review has the one session: this one, from now on.
@@ -969,6 +980,20 @@ fn prompt_summary(
             None
         }
     }
+}
+
+/// Whether `hook` is the user submitting a prompt of their own: a prompt
+/// the harness took, that is not plete's own text (a fenced message, report
+/// or brief), while someone is attached to the task's session (`attached`,
+/// asked last).
+fn user_prompt(hook: &HookEvent, attached: impl FnOnce() -> bool) -> bool {
+    let Some(EventKind::Working(Some(first))) = &hook.kind else {
+        return false;
+    };
+    hook.name == "UserPromptSubmit"
+        && !first.starts_with("<plete-")
+        && !first.starts_with("<jeet-")
+        && attached()
 }
 
 fn sweep_if_assistant(app: &App, task_id: &str, now: i64) -> Result<()> {
@@ -1603,6 +1628,32 @@ mod tests {
             })
             .unwrap();
         (dir, app)
+    }
+
+    #[test]
+    fn a_prompt_typed_while_attached_is_the_users_but_not_plete_s_own() {
+        let typed = |name: &str, detail: Option<&str>, attached: bool| {
+            let h = hook(name, EventKind::Working(detail.map(str::to_string)));
+            user_prompt(&h, || attached)
+        };
+        assert!(typed("UserPromptSubmit", Some("fix the build"), true));
+        // Nobody attached: sent or started by something else.
+        assert!(!typed("UserPromptSubmit", Some("fix the build"), false));
+        // plete's own fenced text, a tool call, or no text at all.
+        assert!(!typed(
+            "UserPromptSubmit",
+            Some("<plete-message from=\"x\">"),
+            true
+        ));
+        assert!(!typed(
+            "UserPromptSubmit",
+            Some("<plete-report id=\"1\">"),
+            true
+        ));
+        assert!(!typed("PreToolUse", Some("Bash"), true));
+        assert!(!typed("UserPromptSubmit", None, true));
+        let stopped = hook("Stop", EventKind::Stopped);
+        assert!(!user_prompt(&stopped, || true));
     }
 
     /// A context that knows of no task and charges nothing.

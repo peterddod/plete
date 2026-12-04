@@ -7324,6 +7324,38 @@ fn a_notifier_that_never_finishes_does_not_hold_plete_up() {
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
 }
 
+/// The user's `task send` at their terminal turns notify on for a task
+/// that has none set; the assistant's does not, nor does it undo an `off`.
+#[cfg(unix)]
+#[test]
+fn the_users_task_send_turns_notify_on_unless_it_was_set() {
+    let lab = StoreLab::new();
+    std::fs::write(
+        lab.home().join("config.toml"),
+        "scan_roots = []\n[assistant]\nallow = [\"task.create\", \"task.send\"]\nnotify = false\n",
+    )
+    .unwrap();
+    let a = task_id(&lab.new_task("fix-a"));
+    let b = task_id(&lab.new_task("fix-b"));
+    let scratch = TempDir::new().unwrap();
+    let tmux = stub_tmux(scratch.path());
+    let tmux_env = tmux.to_string_lossy().to_string();
+    let env = [("PLETE_TMUX", tmux_env.as_str()), ("PLETE_AGENT", "claude")];
+    assert_eq!((notify_of(&lab, &a), notify_of(&lab, &b)), (None, None));
+
+    // The assistant's message is no interest of the user's.
+    let mut root = lab.assistant_pane();
+    succeeded(&root.plete(&["task", "send", "fix-a", "hello"], &lab.home(), &env));
+    assert_eq!(notify_of(&lab, &a), None);
+    succeeded(&lab.plete_at(&["task", "send", "fix-a", "hello"], &lab.home(), &env));
+    assert_eq!(notify_of(&lab, &a), Some(true));
+
+    // Set off, it stays off.
+    succeeded(&lab.plete_at(&["task", "notify", "fix-b", "off"], &lab.home(), &env));
+    succeeded(&lab.plete_at(&["task", "send", "fix-b", "hello"], &lab.home(), &env));
+    assert_eq!(notify_of(&lab, &b), Some(false));
+}
+
 #[cfg(unix)]
 #[test]
 fn task_send_types_queues_or_starts_by_what_the_agent_is_doing() {
