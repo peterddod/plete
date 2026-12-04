@@ -891,6 +891,12 @@ fn task_gate(command: &TaskCommands) -> Gate {
             }
             needs("task.create", action)
         }
+        // Showing it is a read; setting it changes how much the task spends.
+        TaskCommands::Wake { interval: None, .. } => Gate::Free,
+        TaskCommands::Wake {
+            name,
+            interval: Some(interval),
+        } => needs("task.grant", format!("set task {name} to wake: {interval}")),
         TaskCommands::Open { name, .. } => needs("task.open", format!("opened task {name}")),
         // Checks `assistant.interrupt` itself, and lands in the inbox
         // without it.
@@ -1787,6 +1793,7 @@ pub enum Verb {
     TaskUnarchive,
     TaskDelete,
     TaskResync,
+    TaskWake,
     TaskNew,
     ManagerNew,
     ManagerShow,
@@ -1829,6 +1836,7 @@ impl Verb {
             Verb::TaskUnarchive => "task unarchive",
             Verb::TaskDelete => "task delete",
             Verb::TaskResync => "task resync",
+            Verb::TaskWake => "task wake",
             Verb::TaskNew => "task new",
             Verb::ManagerNew => "manager new",
             Verb::ManagerShow => "task show",
@@ -1852,7 +1860,7 @@ impl Verb {
     pub fn reach(self) -> Reach {
         match self {
             Verb::WorktreeAdd | Verb::WorktreeLs | Verb::WorktreePath => Reach::Own,
-            Verb::TaskLast | Verb::TaskPath | Verb::TaskPrs => Reach::OwnOrBelow,
+            Verb::TaskLast | Verb::TaskPath | Verb::TaskPrs | Verb::TaskWake => Reach::OwnOrBelow,
             Verb::TaskSend
             | Verb::TaskInterrupt
             | Verb::TaskOpen
@@ -2009,6 +2017,7 @@ fn node_scope(command: Option<&Commands>) -> Option<Scope> {
                 },
             ),
             TaskCommands::Resync { name, .. } => verb(Verb::TaskResync, key(name)),
+            TaskCommands::Wake { name, .. } => verb(Verb::TaskWake, key(name)),
             TaskCommands::Tree { .. } => Some(Scope::Listed),
             TaskCommands::Subtree(command) => tree_scope(command),
             TaskCommands::New { delegation, .. } => verb(
@@ -2990,6 +2999,7 @@ mod tests {
                 line(&["task", "delete", "{}", "--reparent"]),
             ),
             (Verb::TaskResync, line(&["task", "resync", "{}"])),
+            (Verb::TaskWake, line(&["task", "wake", "{}", "15m"])),
             (Verb::TaskNew, line(&["task", "new", "x", "--parent", "{}"])),
             (
                 Verb::ManagerNew,
@@ -3188,7 +3198,7 @@ mod tests {
             // Written out per verb rather than asked of `Verb::reach`.
             match verb {
                 Verb::WorktreeAdd | Verb::WorktreeLs | Verb::WorktreePath => own,
-                Verb::TaskLast | Verb::TaskPath | Verb::TaskPrs => own || below,
+                Verb::TaskLast | Verb::TaskPath | Verb::TaskPrs | Verb::TaskWake => own || below,
                 Verb::TaskSend
                 | Verb::TaskInterrupt
                 | Verb::TaskOpen
@@ -3409,6 +3419,7 @@ mod tests {
             &["task", "delete", "sib"],
             &["task", "open", "sib"],
             &["task", "resync", "sib"],
+            &["task", "wake", "sib", "15m"],
             &["task", "last", "sib"],
             &["task", "path", "top"],
             &["task", "prs", "sib"],
@@ -3538,6 +3549,8 @@ mod tests {
             (&["task", "prs"], true),
             (&["task", "last", "x"], true),
             (&["task", "resync", "x"], true),
+            (&["task", "wake", "x"], true),
+            (&["task", "wake", "x", "15m"], true),
             (&["agents"], true),
             (&["agents", "ls"], true),
             (&["agents", "show", "planner"], true),
