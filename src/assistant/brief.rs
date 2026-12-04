@@ -305,7 +305,14 @@ pub(crate) fn brief(app: &App, caller: &Caller, key: &str, all: bool) -> Result<
         }
     }
     let held_key = format!("{HELD_PREFIX}{key}");
-    let held = scope::suppressed_since(&app.home, if all { 0 } else { cursors.get(&held_key) });
+    // A log that was removed and started again numbers from 1: a cursor
+    // past its end is from the old one.
+    let newest = scope::suppressed_since(&app.home, 0)
+        .last()
+        .map_or(0, |s| s.id);
+    let cursor = cursors.get(&held_key);
+    let cursor = if cursor > newest { 0 } else { cursor };
+    let held = scope::suppressed_since(&app.home, if all { 0 } else { cursor });
     if !held.is_empty() {
         out.push_str(&format!(
             "plete: {} not pushed to the user {}:\n",

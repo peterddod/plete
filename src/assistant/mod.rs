@@ -410,6 +410,7 @@ fn launch_argv(
         exe,
         &app.config.assistant,
         app.config.permissions.guards(),
+        app.config.permissions.force_push(),
         &branches,
         &task.id,
         wake,

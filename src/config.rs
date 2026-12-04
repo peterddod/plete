@@ -918,11 +918,13 @@ impl MessagesConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PermissionsConfig {
-    /// Whether work tasks push without asking (default: `ask`).
+    /// Whether work tasks push without asking (default: `branches`: to
+    /// `origin`, plain or with a lease; default branches stay denied by
+    /// `guards` or the classifier; `ask` prompts for every push).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub push: Option<PushPolicy>,
     /// Tell the harness's auto-mode classifier what a plete agent's routine
-    /// work is (default: off).
+    /// work is (default: on).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub classifier_context: Option<bool>,
     /// Extra rules for work tasks (`[permissions.task]`).
@@ -942,6 +944,13 @@ pub struct PermissionsConfig {
     /// manager committing and pushing too (default: off).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guards: Option<bool>,
+
+    /// Whether agents may force-push their own branches (default: true).
+    /// With `guards`, false denies every force push too; whichever it is,
+    /// a push to a default branch, `--mirror`, `--all`, merges and
+    /// repository settings stay denied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force_push: Option<bool>,
 }
 
 impl PermissionsConfig {
@@ -950,15 +959,19 @@ impl PermissionsConfig {
     }
 
     pub fn push(&self) -> PushPolicy {
-        self.push.unwrap_or(PushPolicy::Ask)
+        self.push.unwrap_or(PushPolicy::Branches)
     }
 
     pub fn classifier_context(&self) -> bool {
-        self.classifier_context.unwrap_or(false)
+        self.classifier_context.unwrap_or(true)
     }
 
     pub fn guards(&self) -> bool {
         self.guards.unwrap_or(false)
+    }
+
+    pub fn force_push(&self) -> bool {
+        self.force_push.unwrap_or(true)
     }
 }
 
@@ -1304,7 +1317,16 @@ pub const NAMED_ONLY: &[&str] = &["assistant.interrupt", "issue.create", "plete.
 
 /// Capabilities the assistant holds without `[assistant] allow` listing
 /// them, unless `[assistant] deny` does.
-pub const ASSISTANT_DEFAULT_ON: &[&str] = &["issue.create"];
+pub const ASSISTANT_DEFAULT_ON: &[&str] = &[
+    "issue.create",
+    "task.create",
+    "task.send",
+    "task.archive",
+    "worktree.add",
+    "review.start",
+    "project.read",
+    "repo.clone",
+];
 
 /// The tree's keys in `[tasks]` (or `[managers]`), checked and with their
 /// defaults filled in.
@@ -2322,7 +2344,10 @@ mod tests {
             toml::from_str("[assistant]\nallow = [\"task.create\"]\ndeny = [\"issue.create\"]\n")
                 .unwrap();
         assert_eq!(config.assistant.deny, ["issue.create"]);
-        assert_eq!(config.assistant.effective_allow(), ["task.create"]);
+        let mut held = config.assistant.effective_allow();
+        held.sort();
+        assert!(held.iter().any(|h| h == "task.create"));
+        assert!(!held.iter().any(|h| h == "issue.create"));
         let again: Config = toml::from_str(&toml::to_string_pretty(&config).unwrap()).unwrap();
         assert_eq!(again.assistant.deny, ["issue.create"]);
         // Nothing denied: the default is added once, after what is listed.
@@ -2330,12 +2355,24 @@ mod tests {
             allow: vec!["task.create".into()],
             ..AssistantConfig::default()
         };
-        assert_eq!(c.effective_allow(), ["task.create", "issue.create"]);
+        assert_eq!(
+            c.effective_allow(),
+            ["task.create"]
+                .into_iter()
+                .chain(
+                    ASSISTANT_DEFAULT_ON
+                        .iter()
+                        .copied()
+                        .filter(|c| *c != "task.create")
+                )
+                .collect::<Vec<_>>()
+        );
         let c = AssistantConfig {
             allow: vec!["issue.create".into()],
             ..AssistantConfig::default()
         };
-        assert_eq!(c.effective_allow(), ["issue.create"]);
+        assert_eq!(c.effective_allow()[0], "issue.create");
+        assert_eq!(c.effective_allow().len(), ASSISTANT_DEFAULT_ON.len());
         // Empty deny is not written.
         assert!(!toml::to_string(&Config::default())
             .unwrap()
@@ -2388,10 +2425,14 @@ mod tests {
     }
 
     #[test]
-    fn permissions_default_to_asking_and_refuse_what_they_do_not_know() {
+    fn permissions_default_to_pushing_branches_and_refuse_what_they_do_not_know() {
         let config = Config::default();
-        assert_eq!(config.permissions.push(), PushPolicy::Ask);
-        assert!(!config.permissions.classifier_context());
+        assert_eq!(config.permissions.push(), PushPolicy::Branches);
+        assert!(config.permissions.classifier_context());
+        let ask: Config =
+            toml::from_str("[permissions]\npush = \"ask\"\nclassifier_context = false\n").unwrap();
+        assert_eq!(ask.permissions.push(), PushPolicy::Ask);
+        assert!(!ask.permissions.classifier_context());
         assert!(!config.permissions.guards());
         assert!(!config.review.read_only());
         let out = toml::to_string_pretty(&config).unwrap();

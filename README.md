@@ -2811,13 +2811,14 @@ v0.14.0: #105, #107–#129.
 | `[notify.slack] user` | | your Slack member id |
 | `[notify.ntfy] server`, `topic` | `https://ntfy.sh`; no topic | |
 | `[harness] wake_repair` | `"auto"` | `"off"` for no repairs |
-| `[permissions] push` | `"ask"` | `"branches"` |
-| `[permissions] classifier_context` | `false` | |
+| `[permissions] push` | `"branches"` | `"ask"` prompts for every push |
+| `[permissions] classifier_context` | `true` | `false` turns it off |
+| `[permissions] force_push` | `true` | `false` denies force pushes under `guards` |
 | `[permissions.task\|manager\|assistant] allow`, `deny` | `[]` | Claude Code rules |
 | `[tasks] pr` | `"draft"` | `"auto"`, `"ask"`; also per project |
 | `[models] assistant`, `manager`, `task`, `review` | the agent's own | |
 | `[assistant] push` | `false` | `true` pushes as before |
-| `[assistant] deny` | `[]` | `["issue.create"]` takes away what is on by default |
+| `[assistant] deny` | `[]` | takes away what is on by default (`issue.create`, `task.create`, `task.send`, `task.archive`, `worktree.add`, `review.start`, `project.read`, `repo.clone`) |
 | `[tasks] on_archive_issue` | `"none"` | `"comment"`, `"close"` |
 
 **Upgrading to v0.14.0:** the index moves from **schema v9 to v13** the first
@@ -4131,9 +4132,10 @@ agents get new rules when they restart (`plete task restart`).
 
 ```toml
 [permissions]
-push = "branches"           # "branches" | "ask" (default "ask")
-classifier_context = true   # default false
-guards = true               # default false: deny force-pushes, merges, default-branch pushes
+push = "branches"           # "branches" | "ask" (default "branches")
+classifier_context = true   # default true
+guards = true               # default false: deny merges, default-branch pushes and the like
+force_push = true           # default true: guards leave force pushes of an agent's own branch; false denies them
 
 [permissions.task]          # Claude Code rules, added as written
 allow = ["Bash(cargo test:*)"]
@@ -4149,26 +4151,42 @@ allow = []
 deny  = []
 ```
 
-- **`push = "branches"`** lets work tasks push without a prompt:
+- **`push = "branches"`** (the default) lets work tasks push without a prompt:
   `git push origin …`, `git push -u origin …`, `git push --set-upstream
   origin …` and `git push --force-with-lease …`. Pushes to a default branch
   and plain force-pushes stay denied, and pushes to other remotes still
   prompt. With `guards`, reviews are still denied `git push`, under `[review] read_only`. Under `"ask"`
   pushes are left to Claude Code, which asks or, in auto mode, classifies
   them.
-- **`classifier_context = true`** gives Claude Code's auto-mode classifier
+- **`classifier_context = true`** (the default; `false` turns it off) gives Claude Code's auto-mode classifier
   a short description of a task's routine work (`autoMode.environment`,
   after its own defaults), so it stops flagging pushes of the task's own
   branch and pull requests that no rule covers.
 - **`guards = true`** puts back the rules plete used to write for every agent:
-  `ALWAYS_DENY` (force-pushes, merges outside `plete pr merge`, `gh repo edit`,
-  `gh secret`, `gh api` DELETE) and pushes to default branches, for the
-  assistant, every task, every review and the setup agent.
+  `ALWAYS_DENY` (merges outside `plete pr merge`, `--mirror`, `--all`, `gh repo
+  edit`, `gh secret`, `gh api` DELETE) and pushes to default branches, for the
+  assistant, every task, every review and the setup agent. With `force_push =
+  false` it denies force pushes too; whichever it is, a force push to a default
+  branch stays denied.
 - **`[permissions.task]`, `[permissions.manager]`, `[permissions.review]`,
   `[permissions.assistant]`**: extra `allow` and `deny` rules in Claude Code's
   syntax, appended for work tasks, reviews' agents and the assistant.
   `[permissions.manager]` matters only for old-style manager rows, which are
   no longer made; it is kept for one release.
+
+**Changed defaults (explicit config always wins).** `[permissions] push` is
+now `"branches"` and `classifier_context` `true`; `[permissions] force_push`
+(`true`) is new; the assistant holds `task.create`, `task.send`,
+`task.archive`, `worktree.add`, `review.start`, `project.read` and
+`repo.clone` unless `[assistant] deny` lists them (`pr.merge`, `task.delete`,
+`project.delete`, `shell.install`, `watch.install`, `repo.import`,
+`pr.review`, `pr.comment` stay opt-in). A work task with a parent has the plete
+commands of every capability it holds pre-approved, not only with
+`task.create` (the capability gate still decides). `gh pr list`, `gh pr
+status`, `gh issue view`, `gh issue list` and `gh repo view` are pre-approved
+read-only (`gh api` is not). Unchanged: `gh pr ready` under a draft policy,
+withheld external commands, read-only reviews' no-push rule and
+`[permissions.<role>]` rules; writes outside the sandbox still prompt.
 
 #### Restrictions are opt-in
 
@@ -4181,8 +4199,9 @@ restrict:
 
 - `[tasks] default_allow`, or `--allow` on `plete task new` and `plete task
   grant`, narrow what a new task may do (for example `["worktree.add"]`).
-- `[permissions] guards = true` denies force-pushes, merges outside `plete pr
-  merge`, default-branch pushes and the like to every agent.
+- `[permissions] guards = true` denies merges outside `plete pr merge`,
+  default-branch pushes and the like to every agent (force pushes too with
+  `force_push = false`).
 - `[review] read_only = true` limits reviews to reading, and denies them every
   push.
 - `[permissions.task]`, `[permissions.review]` or

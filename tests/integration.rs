@@ -3488,6 +3488,15 @@ fn task_open_runs_claude_in_tmux_with_plete_hooks() {
             "Bash(gh pr diff:*)",
             "Bash(gh run view:*)",
             "Bash(gh run list:*)",
+            "Bash(gh pr list:*)",
+            "Bash(gh pr status:*)",
+            "Bash(gh issue view:*)",
+            "Bash(gh issue list:*)",
+            "Bash(gh repo view:*)",
+            "Bash(git push origin:*)",
+            "Bash(git push -u origin:*)",
+            "Bash(git push --set-upstream origin:*)",
+            "Bash(git push --force-with-lease:*)",
             "Bash(gh pr create:*)"
         ])
     );
@@ -6799,8 +6808,13 @@ fn the_assistant_does_only_what_it_is_allowed_and_says_so() {
     let config = lab.home().join("config.toml");
     let mut root = lab.assistant_pane();
 
-    // Nothing is allowed until config.toml says so: refused, with what to
+    // `task.create` is on by default; denied here, it is refused, with what to
     // do about it, before anything is made.
+    std::fs::write(
+        &config,
+        "scan_roots = []\n[assistant]\ndeny = [\"task.create\"]\n",
+    )
+    .unwrap();
     let output = root.plete(&["task", "new", "fix-login"], &lab.home(), &env);
     assert!(!output.status.success());
     let stderr = stderr_of(&output);
@@ -7852,7 +7866,7 @@ fn chat_sets_up_the_assistant_and_runs_each_session_in_its_own_window() {
     let env = [("PLETE_TMUX", tmux_env.as_str()), ("PLETE_AGENT", "claude")];
     std::fs::write(
         lab.home().join("config.toml"),
-        "scan_roots = []\n[permissions]\nguards = true\n[assistant]\nallow = [\"task.create\", \"pr.comment\"]\n",
+        "scan_roots = []\n[permissions]\nguards = true\nforce_push = false\n[assistant]\nallow = [\"task.create\", \"pr.comment\"]\n",
     )
     .unwrap();
     succeeded(&lab.plete(&["ls"]));
@@ -9943,6 +9957,25 @@ fn the_user_and_the_assistant_start_and_quiet_tasks_for_the_user() {
     assert!(notify_flags_of(&lab, &x).1);
 }
 
+/// `deny = [...]` of the capabilities the assistant holds by default, less
+/// those `allow` (a TOML list body) names, so a test sees only what it allows.
+fn deny_unless(allow: &str) -> String {
+    let denied: Vec<String> = [
+        "task.create",
+        "task.send",
+        "task.archive",
+        "worktree.add",
+        "review.start",
+        "project.read",
+        "repo.clone",
+    ]
+    .iter()
+    .filter(|c| !allow.contains(*c))
+    .map(|c| format!("\"{c}\""))
+    .collect();
+    format!("deny = [{}]\n", denied.join(", "))
+}
+
 /// A task's `notify` column: `None` while nothing has decided.
 #[cfg(unix)]
 fn notify_of(lab: &StoreLab, task_id: &str) -> Option<bool> {
@@ -10024,7 +10057,7 @@ fn the_assistant_stripping_its_environment_is_still_the_assistant() {
     let lab = StoreLab::new();
     std::fs::write(
         lab.home().join("config.toml"),
-        "scan_roots = []\n[assistant]\nallow = []\nnotify = false\n",
+        "scan_roots = []\n[assistant]\nallow = []\ndeny = [\"task.create\"]\nnotify = false\n",
     )
     .unwrap();
     let mut root = lab.assistant_pane();
@@ -10603,7 +10636,7 @@ fn a_root_worker_is_granted_and_budgeted_within_what_the_assistant_holds() {
         lab.home().join("config.toml"),
         // `notify = false` silences the assistant's own actions, never a
         // held grant (M9).
-        "scan_roots = []\n[permissions]\nguards = true\n[assistant]\nnotify = false\nallow = [\"task.create\", \
+        "scan_roots = []\n[permissions]\nguards = true\n[assistant]\nnotify = false\ndeny = [\"task.send\"]\nallow = [\"task.create\", \
          \"worktree.add\", \"manager.grant\", \"pr.merge\"]\n",
     )
     .unwrap();
@@ -10852,7 +10885,11 @@ fn only_a_caller_holding_repo_clone_clones_through_a_worktree() {
     let config = |allow: &str| {
         std::fs::write(
             lab.home().join("config.toml"),
-            format!("scan_roots = []\n[assistant]\nnotify = false\nallow = [{allow}]\n"),
+            format!(
+                "scan_roots = []\n[assistant]\nnotify = false\n{}allow = [{allow}]\n",
+                // On by default: denied until the test allows it.
+                deny_unless(allow)
+            ),
         )
         .unwrap();
     };
@@ -11177,8 +11214,11 @@ fn a_manager_makes_and_reaches_only_its_own_subtree() {
     let lab = StoreLab::new();
     std::fs::write(
         lab.home().join("config.toml"),
-        "scan_roots = []\n[assistant]\nallow = [\"task.create\", \"worktree.add\", \
-         \"manager.grant\", \"pr.merge\"]\n",
+        format!(
+            "scan_roots = []\n[assistant]\n{}allow = [\"task.create\", \"worktree.add\", \
+             \"manager.grant\", \"pr.merge\"]\n",
+            deny_unless("task.create worktree.add")
+        ),
     )
     .unwrap();
     let api = lab.new_task_with("api", &["--parent", "assistant"]);
@@ -11576,7 +11616,7 @@ fn manager_new_makes_a_manager_under_the_assistant_and_starts_it() {
     let lab = StoreLab::new();
     std::fs::write(
         lab.home().join("config.toml"),
-        "scan_roots = []\n[permissions]\nguards = true\n\
+        "scan_roots = []\n[permissions]\nguards = true\nforce_push = false\n\
          [assistant]\nallow = [\"task.create\", \"task.send\"]\n",
     )
     .unwrap();
@@ -11859,7 +11899,15 @@ fn the_assistant_makes_a_manager_only_with_task_create() {
     let config = |allow: &str| {
         std::fs::write(
             lab.home().join("config.toml"),
-            format!("scan_roots = []\n[assistant]\nnotify = false\nallow = [{allow}]\n"),
+            format!(
+                "scan_roots = []\n[assistant]\nnotify = false\n{}allow = [{allow}]\n",
+                // On by default: denied until the test allows it.
+                if allow.contains("create") {
+                    ""
+                } else {
+                    "deny = [\"task.create\"]\n"
+                }
+            ),
         )
         .unwrap();
     };
@@ -12345,6 +12393,11 @@ fn a_manager_runs_its_own_subtree_and_nothing_else() {
         "gh pr diff",
         "gh run view",
         "gh run list",
+        "gh pr list",
+        "gh pr status",
+        "gh issue view",
+        "gh issue list",
+        "gh repo view",
         "plete prs",
         "plete path",
         "plete task ls",
@@ -12380,6 +12433,10 @@ fn a_manager_runs_its_own_subtree_and_nothing_else() {
         "plete manager pause",
         "plete manager resume",
         "plete manager stop",
+        "git push origin",
+        "git push -u origin",
+        "git push --set-upstream origin",
+        "git push --force-with-lease",
         "gh pr create",
     ]
     .iter()
@@ -12998,8 +13055,11 @@ fn running_tree(lab: &StoreLab, tmux: &std::path::Path) -> (String, String, Vec<
     // Today's push delivery, as `[assistant] push = true` keeps it.
     std::fs::write(
         lab.home().join("config.toml"),
-        "scan_roots = []\n[assistant]\nnotify = false\npush = true\nallow = [\"task.create\", \
-         \"task.send\", \"worktree.add\"]\n",
+        format!(
+            "scan_roots = []\n[assistant]\nnotify = false\npush = true\n{}allow = [\"task.create\", \
+             \"task.send\", \"worktree.add\"]\n",
+            deny_unless("task.create task.send worktree.add")
+        ),
     )
     .unwrap();
     lab.clone_repo("widget");
@@ -13538,6 +13598,11 @@ fn archive_and_unarchive_recursive_take_a_managers_tree() {
 #[test]
 fn a_task_with_a_parent_may_only_add_worktrees_to_itself() {
     let lab = StoreLab::new();
+    std::fs::write(
+        lab.home().join("config.toml"),
+        format!("scan_roots = []\n[assistant]\n{}", deny_unless("")),
+    )
+    .unwrap();
     lab.clone_repo("widget");
     lab.new_task_with("x", &["--parent", "assistant"]);
     let y = lab.new_task_with("y", &[]);
@@ -14471,6 +14536,11 @@ fn a_session_started_after_a_rotation_is_told_to_read_its_state_once() {
 #[test]
 fn hooks_tell_the_parent_when_its_task_waits_or_ends() {
     let lab = StoreLab::new();
+    std::fs::write(
+        lab.home().join("config.toml"),
+        format!("scan_roots = []\n[assistant]\n{}", deny_unless("")),
+    )
+    .unwrap();
     let x = lab.new_task_with("x", &["--parent", "assistant", "--goal", "fix the login"]);
     let y = lab.new_task_with("y", &[]);
     let x_dir = lab.home().join("tasks/x");
@@ -14666,6 +14736,15 @@ fn a_node_launch_carries_deny_rules() {
             "Bash(gh pr diff:*)",
             "Bash(gh run view:*)",
             "Bash(gh run list:*)",
+            "Bash(gh pr list:*)",
+            "Bash(gh pr status:*)",
+            "Bash(gh issue view:*)",
+            "Bash(gh issue list:*)",
+            "Bash(gh repo view:*)",
+            "Bash(git push origin:*)",
+            "Bash(git push -u origin:*)",
+            "Bash(git push --set-upstream origin:*)",
+            "Bash(git push --force-with-lease:*)",
             "Bash(gh pr create:*)"
         ])
     );
@@ -15611,6 +15690,11 @@ fn agents_tab_makes_a_planner_under_a_node() {
         return;
     }
     let lab = StoreLab::new();
+    std::fs::write(
+        lab.home().join("config.toml"),
+        format!("scan_roots = []\n[assistant]\n{}", deny_unless("")),
+    )
+    .unwrap();
     let scratch = TempDir::new().unwrap();
     let tmux = stub_tmux(scratch.path());
     multi_session(&tmux);
