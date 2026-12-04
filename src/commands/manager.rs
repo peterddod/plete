@@ -408,8 +408,14 @@ pub struct Shown {
     pub kind: &'static str,
     pub state: &'static str,
     pub parent: Option<String>,
-    /// Its done and questions do not notify the user (`plete task quiet`).
+    /// Its done and questions do not notify the user (`plete task quiet`,
+    /// `plete task notify off`).
     pub quiet: bool,
+    /// Whether its own events notify the user, as set or by who started it.
+    pub notify: bool,
+    /// `Some` when `notify` is not what who started it gives: for the text.
+    #[serde(skip)]
+    pub notify_note: Option<bool>,
     pub brief: Option<Brief>,
     /// What its grant names, as stored.
     pub grant: Vec<String>,
@@ -671,7 +677,10 @@ pub fn shown(app: &App, caller: &Caller, task: &TaskRecord) -> Result<Shown> {
             needs_user: r.needs_user,
         });
     }
-    let quiet = app.db.task_notify_flags(&task.id)?.quiet;
+    let flags = app.db.task_notify_flags(&task.id)?;
+    let quiet = flags.quiet || flags.notify == Some(false);
+    let notify = flags.resolved();
+    let notify_note = flags.unusual();
     Ok(Shown {
         task: task.slug.clone(),
         path,
@@ -679,6 +688,8 @@ pub fn shown(app: &App, caller: &Caller, task: &TaskRecord) -> Result<Shown> {
         state: task.state.as_str(),
         parent,
         quiet,
+        notify,
+        notify_note,
         brief,
         grant,
         effective,
@@ -770,9 +781,10 @@ pub fn shown_text(s: &Shown) -> String {
         true => "nothing".to_string(),
         false => items.join(", "),
     };
-    let quiet = match s.quiet {
-        true => ", quiet",
-        false => "",
+    let quiet = match s.notify_note {
+        Some(true) => ", notify on",
+        Some(false) => ", notify off",
+        None => "",
     };
     let mut out = format!("task {} ({}, {}{quiet})\n", s.path, s.kind, s.state);
     match &s.brief {
@@ -1764,6 +1776,7 @@ mod tests {
                 "path": "assistant/api",
                 "issue": null,
                 "quiet": false,
+                "notify": false,
                 "kind": "work",
                 "state": "active",
                 "parent": "assistant",

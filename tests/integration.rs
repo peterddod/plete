@@ -9770,12 +9770,13 @@ fn the_user_and_the_assistant_start_and_quiet_tasks_for_the_user() {
             .unwrap_or_default()
             .to_string()
     };
-    assert!(line("x").ends_with("(quiet)"), "{listed}");
-    assert!(!line("y").contains("(quiet)"), "{listed}");
+    assert!(line("x").ends_with("(notify off)"), "{listed}");
+    assert!(!line("y").contains("(notify"), "{listed}");
     let show = lab.plete_at(&["manager", "show", "x"], &lab.home(), &[]);
     succeeded(&show);
     assert!(
-        String::from_utf8_lossy(&show.stdout).starts_with("task assistant/x (work, active, quiet)"),
+        String::from_utf8_lossy(&show.stdout)
+            .starts_with("task assistant/x (work, active, notify off)"),
         "{}",
         String::from_utf8_lossy(&show.stdout)
     );
@@ -9816,7 +9817,7 @@ fn the_user_and_the_assistant_start_and_quiet_tasks_for_the_user() {
     );
     assert!(!output.status.success());
     assert!(
-        stderr_of(&output).contains("--for-user and --quiet are for the user"),
+        stderr_of(&output).contains("--for-user, --notify and --quiet are for the user"),
         "{}",
         stderr_of(&output)
     );
@@ -9830,6 +9831,81 @@ fn the_user_and_the_assistant_start_and_quiet_tasks_for_the_user() {
     );
     assert!(!output.status.success());
     assert!(notify_flags_of(&lab, &x).1);
+}
+
+/// A task's `notify` column: `None` while nothing has decided.
+#[cfg(unix)]
+fn notify_of(lab: &StoreLab, task_id: &str) -> Option<bool> {
+    lab.index()
+        .query_row("SELECT notify FROM tasks WHERE id = ?1", [task_id], |r| {
+            r.get(0)
+        })
+        .unwrap()
+}
+
+/// `--notify`, `plete task notify` and `--quiet` (= off) set a task's
+/// notify; `--for-user` implies it; an unknown value is refused.
+#[cfg(unix)]
+#[test]
+fn task_new_notify_and_task_notify_set_whether_a_task_notifies() {
+    let lab = StoreLab::new();
+    std::fs::write(
+        lab.home().join("config.toml"),
+        "scan_roots = []\n[assistant]\nallow = [\"task.create\"]\nnotify = false\n",
+    )
+    .unwrap();
+    let mut root = lab.assistant_pane();
+    let mut make = |args: &[&str]| {
+        let mut full = vec!["task", "new"];
+        full.extend_from_slice(args);
+        let output = root.plete(&full, &lab.home(), &[]);
+        succeeded(&output);
+        task_id(&path_from(&output))
+    };
+    let plain = make(&["a"]);
+    let on = make(&["b", "--notify"]);
+    let off = make(&["c", "--quiet"]);
+    let for_user = make(&["d", "--for-user"]);
+    assert_eq!(notify_of(&lab, &plain), None);
+    assert_eq!(notify_of(&lab, &on), Some(true));
+    assert_eq!(notify_of(&lab, &off), Some(false));
+    assert_eq!(notify_of(&lab, &for_user), Some(true));
+
+    succeeded(&root.plete(&["task", "notify", "a", "on"], &lab.home(), &[]));
+    assert_eq!(notify_of(&lab, &plain), Some(true));
+    succeeded(&root.plete(&["task", "notify", "a", "off"], &lab.home(), &[]));
+    assert_eq!(notify_of(&lab, &plain), Some(false));
+    // The user at their terminal, too.
+    succeeded(&lab.plete_at(&["task", "notify", "a", "on"], &lab.home(), &[]));
+    assert_eq!(notify_of(&lab, &plain), Some(true));
+
+    let output = root.plete(&["task", "notify", "a", "maybe"], &lab.home(), &[]);
+    assert!(!output.status.success());
+    assert_eq!(notify_of(&lab, &plain), Some(true));
+    let output = root.plete(
+        &["task", "new", "e", "--notify", "--quiet"],
+        &lab.home(),
+        &[],
+    );
+    assert!(!output.status.success());
+    assert!(!lab.home().join("tasks/e").exists());
+
+    let show = lab.plete_at(&["manager", "show", "a", "--json"], &lab.home(), &[]);
+    succeeded(&show);
+    let shown: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert_eq!(
+        (shown["notify"].clone(), shown["quiet"].clone()),
+        (true.into(), false.into())
+    );
+    let show = lab.plete_at(&["manager", "show", "c", "--json"], &lab.home(), &[]);
+    let shown: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert_eq!(
+        (shown["notify"].clone(), shown["quiet"].clone()),
+        (false.into(), true.into())
+    );
+    // `quiet --off` leaves it undecided again.
+    succeeded(&root.plete(&["task", "quiet", "c", "--off"], &lab.home(), &[]));
+    assert_eq!(notify_of(&lab, &off), None);
 }
 
 #[cfg(unix)]

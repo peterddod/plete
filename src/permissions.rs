@@ -915,6 +915,10 @@ fn task_gate(command: &TaskCommands) -> Gate {
                 false => format!("made task {name} quiet"),
             },
         ),
+        TaskCommands::Notify { name, state } => needs(
+            "task.create",
+            format!("set task {name} to notify you {state}"),
+        ),
         TaskCommands::Archive {
             name, recursive, ..
         } => needs(
@@ -1999,7 +2003,7 @@ fn node_scope(command: Option<&Commands>) -> Option<Scope> {
             // Only the user vouches for an agent.
             TaskCommands::Adopt { .. } => None,
             // Only the user or the assistant quiets a task.
-            TaskCommands::Quiet { .. } => None,
+            TaskCommands::Quiet { .. } | TaskCommands::Notify { .. } => None,
             TaskCommands::Archive {
                 name, recursive, ..
             } => verb(
@@ -3556,6 +3560,7 @@ mod tests {
             (&["task", "restart", "x"], true),
             (&["task", "adopt", "x"], false),
             (&["task", "quiet", "x"], false),
+            (&["task", "notify", "x", "on"], false),
             (&["task", "archive", "x"], true),
             (&["task", "unarchive", "x"], true),
             (&["task", "delete", "x"], true),
