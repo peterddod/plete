@@ -750,10 +750,11 @@ fn task_hooks(
     .into_iter()
     .map(str::to_string)
     .collect();
-    // A work task only once it may have tasks under it, and only plete's
-    // own commands: it is asked at the prompt for the rest, as before.
+    // A work task only once it holds something (its parent granted it), and
+    // only plete's own commands of what it holds: it is asked at the prompt
+    // for the rest. The capability gate still enforces at run time.
     let work = task.kind == TaskKind::Work;
-    if !work || held.iter().any(|c| c == "task.create") {
+    if !work || !held.is_empty() {
         for command in permissions::allowed_commands(&held) {
             // The assistant's todo list, which a task keeps by hand.
             let own = permissions::OWN.contains(&command.as_str());
@@ -1259,7 +1260,8 @@ mod tests {
     fn the_assistant_is_pre_approved_what_it_is_allowed() {
         let settings = AssistantConfig {
             allow: vec!["task.send".into()],
-            deny: Vec::new(),
+            // Default-on now: denied here, to see what `allow` adds.
+            deny: vec!["task.create".into()],
             notify: None,
             rules: Vec::new(),
             push: None,
@@ -1290,6 +1292,61 @@ mod tests {
         );
         // A task with a parent reports to it without a prompt.
         assert!(ALLOWED.contains(&"plete report"));
+    }
+
+    #[test]
+    fn a_task_with_a_parent_has_the_commands_of_every_capability_it_holds_pre_approved() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let mut app = App {
+            config: crate::config::load_or_create(&home).unwrap(),
+            db: crate::db::Database::open(&crate::config::index_path(&home)).unwrap(),
+            new_home: None,
+            home,
+        };
+        app.config.assistant.allow = vec!["task.send".into(), "task.archive".into()];
+        let root = crate::assistant::ensure(&app).unwrap();
+        let row = |slug: &str| TaskRecord {
+            id: format!("{slug}-id"),
+            slug: slug.into(),
+            name: slug.into(),
+            kind: TaskKind::Work,
+            parent_id: Some(root.id.clone()),
+            ..root.clone()
+        };
+        let (sender, none) = (row("sender"), row("none"));
+        for (task, grant) in [(&sender, &["task.send"][..]), (&none, &[][..])] {
+            app.db.insert_task(task).unwrap();
+            app.db.set_grants(&task.id, grant).unwrap();
+        }
+        let claude = harness::default_harness();
+        // Holding only `task.send`: that one, not `task.create`'s or an
+        // un-held capability's (`task.archive` is allowed above, not granted).
+        let hooks = task_hooks(&app, &sender, claude, "/bin/plete".into()).unwrap();
+        assert!(hooks.allow.contains(&"plete task send".to_string()));
+        for not in ["plete task new", "plete task archive"] {
+            assert!(!hooks.allow.contains(&not.to_string()), "{not}");
+        }
+        // Pushing branches is allowed by default; `ask` brings the prompt back,
+        // and with guards a push to a default branch is denied whatever allows.
+        for push in permissions::PUSH_ALLOW {
+            assert!(hooks.allow.contains(&push.to_string()), "{push}");
+        }
+        app.config.permissions.push = Some(PushPolicy::Ask);
+        let asked = task_hooks(&app, &sender, claude, "/bin/plete".into()).unwrap();
+        assert!(!asked.allow.contains(&"git push origin".to_string()));
+        app.config.permissions.push = None;
+        app.config.permissions.guards = Some(true);
+        let guarded = task_hooks(&app, &sender, claude, "/bin/plete".into()).unwrap();
+        assert!(guarded.allow.contains(&"git push origin".to_string()));
+        assert!(guarded.deny.contains(&"git push * main".to_string()));
+        app.config.permissions.guards = None;
+        // Holding nothing: only what every task has.
+        let hooks = task_hooks(&app, &none, claude, "/bin/plete".into()).unwrap();
+        assert!(!hooks.allow.contains(&"plete task send".to_string()));
+        assert!(hooks.allow.contains(&"plete report".to_string()));
+        // The gate that refuses what a task does not hold is `permissions`':
+        // pre-approving a command only skips the prompt.
     }
 
     #[test]
@@ -1454,7 +1511,7 @@ mod tests {
     }
 
     #[test]
-    fn config_rules_go_to_their_role_and_the_classifier_context_is_opt_in() {
+    fn config_rules_go_to_their_role_and_the_classifier_context_is_opt_out() {
         let config: crate::config::Config = toml::from_str(
             "[permissions]\nclassifier_context = true\n\
              [permissions.task]\nallow = [\"Bash(cargo test:*)\"]\ndeny = [\"Bash(rm:*)\"]\n\
@@ -1483,13 +1540,25 @@ mod tests {
         );
         assert_eq!(review.extra_allow, ["Bash(gh pr view:*)"]);
         assert_eq!(review.extra_deny, ["Bash(git push:*)"]);
-        // Off by default, and nothing added.
+        // On by default, with no rule added; off when set so.
         let plain = with_config_rules(
             HookSetup::default(),
             &PermissionsConfig::default(),
             Role::Work,
         );
-        assert!(plain.environment.is_none() && plain.extra_allow.is_empty());
+        assert_eq!(
+            plain.environment.as_deref(),
+            Some(permissions::CLASSIFIER_CONTEXT)
+        );
+        assert!(plain.extra_allow.is_empty());
+        let off = with_config_rules(
+            HookSetup::default(),
+            &toml::from_str::<crate::config::Config>("[permissions]\nclassifier_context = false\n")
+                .unwrap()
+                .permissions,
+            Role::Work,
+        );
+        assert!(off.environment.is_none());
         // plete's own denies stay whatever the config adds.
         let settings = AssistantConfig::default();
         let hooks = assistant_hooks(

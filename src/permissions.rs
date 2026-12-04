@@ -281,6 +281,11 @@ pub const GH_READ_ONLY: &[&str] = &[
     "gh pr diff",
     "gh run view",
     "gh run list",
+    "gh pr list",
+    "gh pr status",
+    "gh issue view",
+    "gh issue list",
+    "gh repo view",
 ];
 
 /// The pushes a work task makes without asking under `[permissions] push =
@@ -2731,14 +2736,15 @@ mod tests {
         let k = add(&app, "k", TaskKind::Work, Some(&m), &every());
         // `issue.create` is on for the assistant without being listed, and the
         // grants here name it (`every`), so these hold it.
-        assert_eq!(
-            sorted(effective(&app, &m).unwrap()),
-            ["issue.create", "pr.merge", "task.create"]
+        let want = sorted(
+            crate::config::ASSISTANT_DEFAULT_ON
+                .iter()
+                .copied()
+                .chain(["pr.merge"])
+                .collect(),
         );
-        assert_eq!(
-            sorted(effective(&app, &k).unwrap()),
-            ["issue.create", "pr.merge", "task.create"]
-        );
+        assert_eq!(sorted(effective(&app, &m).unwrap()), want);
+        assert_eq!(sorted(effective(&app, &k).unwrap()), want);
     }
 
     #[test]
@@ -2748,10 +2754,12 @@ mod tests {
             let (_dir, mut app, _w) = tree();
             app.config.assistant.allow = root.iter().map(|c| c.to_string()).collect();
             let root_row = crate::assistant::ensure(&app).unwrap();
-            // `issue.create` is on for the assistant whatever it lists.
+            // The default-on capabilities are held whatever it lists.
             let mut root = root.clone();
-            if !root.contains(&"issue.create") {
-                root.push("issue.create");
+            for on in crate::config::ASSISTANT_DEFAULT_ON {
+                if !root.contains(on) {
+                    root.push(on);
+                }
             }
             assert_eq!(
                 sorted(effective(&app, &root_row).unwrap()),
@@ -2777,6 +2785,12 @@ mod tests {
 
         let (_dir, mut app, _w) = tree();
         app.config.assistant.allow = vec!["task.create".into(), "task.send".into()];
+        // Only these two, for the cut below.
+        app.config.assistant.deny = crate::config::ASSISTANT_DEFAULT_ON
+            .iter()
+            .filter(|c| !["task.create", "task.send", "issue.create"].contains(c))
+            .map(|c| c.to_string())
+            .collect();
         let root = crate::assistant::ensure(&app).unwrap();
         let m1 = add(&app, "m1", TaskKind::Work, Some(&root), &every());
         let m2 = add(
@@ -3371,11 +3385,13 @@ mod tests {
         let kid = add(&app, "kid", TaskKind::Work, Some(&m), &["worktree.add"]);
         let send = ["task", "send", "kid", "hi"];
         // In its grant, but the assistant lacks it.
+        app.config.assistant.deny = vec!["task.send".into()];
         let e = node_of(&app, &m, &send, false).unwrap_err().to_string();
         assert!(
             e.contains("`task.send`") && e.contains("[assistant] allow"),
             "{e}"
         );
+        app.config.assistant.deny.clear();
         app.config.assistant.allow = every().iter().map(|c| c.to_string()).collect();
         let done = authorize_as(
             &app,
@@ -3428,10 +3444,12 @@ mod tests {
         let (_dir, mut app, w) = tree();
         app.db.set_grants(&w.id, &["worktree.add"]).unwrap();
         let add = ["worktree", "add", "r", "--task", "w"];
+        app.config.assistant.deny = vec!["worktree.add".into()];
         let refused = node_of(&app, &w, &add, false).unwrap_err().to_string();
         assert!(refused.contains("`worktree.add`"), "{refused}");
         assert!(refused.contains("[assistant] allow"), "{refused}");
 
+        app.config.assistant.deny.clear();
         app.config.assistant.allow = vec!["worktree.add".into()];
         node_of(&app, &w, &add, false).unwrap();
         for other in ["sib", "top"] {
@@ -3905,6 +3923,68 @@ mod tests {
         assert!(!deny.contains(&"git push --force".to_string()));
         assert!(!deny.contains(&"git push * main".to_string()));
         assert!(crate::config::PermissionsConfig::default().force_push());
+    }
+
+    #[test]
+    fn the_assistant_holds_the_approved_defaults_and_nothing_irreversible() {
+        let mut config = crate::config::AssistantConfig::default();
+        let mut held = config.effective_allow();
+        held.sort();
+        assert_eq!(
+            held,
+            [
+                "issue.create",
+                "project.read",
+                "repo.clone",
+                "review.start",
+                "task.archive",
+                "task.create",
+                "task.send",
+                "worktree.add"
+            ]
+        );
+        for opt_in in [
+            "pr.merge",
+            "task.delete",
+            "project.delete",
+            "shell.install",
+            "watch.install",
+            "repo.import",
+            "pr.review",
+            "pr.comment",
+        ] {
+            assert!(!held.iter().any(|h| h == opt_in), "{opt_in}");
+        }
+        // The user's config still wins, both ways.
+        config.deny = vec!["task.send".into()];
+        config.allow = vec!["pr.merge".into()];
+        let held = config.effective_allow();
+        assert!(!held.iter().any(|h| h == "task.send"));
+        assert!(held.iter().any(|h| h == "pr.merge"));
+    }
+
+    #[test]
+    fn the_read_only_gh_commands_include_the_listing_ones_but_not_the_api() {
+        for command in [
+            "gh pr list",
+            "gh pr status",
+            "gh issue view",
+            "gh issue list",
+            "gh repo view",
+        ] {
+            assert!(GH_READ_ONLY.contains(&command), "{command}");
+        }
+        assert!(!GH_READ_ONLY.iter().any(|c| c.starts_with("gh api")));
+        // None is denied by any pattern, whichever the switch says.
+        for force_push in [true, false] {
+            let deny = denied_commands(&main_master(), force_push);
+            for command in GH_READ_ONLY {
+                assert!(
+                    !deny.iter().any(|d| command.starts_with(d.as_str())),
+                    "{command}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -4505,8 +4585,10 @@ mod tests {
         let node = review_of(Some("w-id"));
         let gone = review_of(Some("gone-id"));
         // As the assistant: `[assistant] allow` decides.
+        app.config.assistant.deny = vec!["worktree.add".into()];
         let e = run_as(&app, &none, &new, false).unwrap_err();
         assert!(e.to_string().contains("[assistant] allow"), "{e}");
+        app.config.assistant.deny.clear();
         app.config.assistant.allow = vec!["worktree.add".into()];
         run_as(&app, &none, &new, false).unwrap();
         // A top-level task's agent is ungated in plete, so is its review's.
