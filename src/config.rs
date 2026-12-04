@@ -580,6 +580,15 @@ pub struct Rule {
     /// empty for any.
     #[serde(default)]
     pub repos: Vec<String>,
+    /// Authors of the pull request or issue it is for, with `*` globs; empty
+    /// for any. An event whose author is not known never matches when this
+    /// is set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authors: Vec<String>,
+    /// The `reason` GitHub gave for the event, with `*` globs; empty for
+    /// any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<String>,
     pub action: RuleAction,
 }
 
@@ -599,7 +608,9 @@ pub enum EventKind {
 }
 
 /// What a rule does with the events it matches: `action = "assistant"`,
-/// `"task"`, `"review"`, `"notify"` or `"manager:<slug>"` in config.toml.
+/// `"task"`, `"review"`, `"notify"`, `"task:<slug>"` or `"manager:<slug>"`
+/// (the same as `task:<slug>`) in config.toml; `{ task = "<slug>" }` and
+/// `{ manager = "<slug>" }` are read too.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuleAction {
     /// Hand it to the assistant, which decides what to do within what it is
@@ -614,11 +625,11 @@ pub enum RuleAction {
     Review,
     /// A desktop notification, nothing more.
     Notify,
-    /// Hand it to the manager with this slug, which acts within its own
-    /// grant and subtree. The slug is looked up as each event is sent, not
-    /// when config.toml is read: with no active manager of that slug, the
-    /// event goes to the assistant.
-    Manager(String),
+    /// Hand it to the task with this slug, which acts within its own grant
+    /// and subtree. The slug is looked up as each event is sent, not when
+    /// config.toml is read: with no active task of that slug, the event
+    /// goes to the assistant.
+    Slug(String),
 }
 
 impl RuleAction {
@@ -631,16 +642,20 @@ impl RuleAction {
             "notify" => return Ok(RuleAction::Notify),
             _ => {}
         }
-        let Some(slug) = text.strip_prefix("manager:") else {
+        let Some((form, slug)) = text
+            .strip_prefix("task:")
+            .map(|s| ("task", s))
+            .or_else(|| text.strip_prefix("manager:").map(|s| ("manager", s)))
+        else {
             bail!(
-                "unknown rule action `{text}`: expected assistant, task, review, notify or manager:<slug>"
+                "unknown rule action `{text}`: expected assistant, task, review, notify, task:<slug> or manager:<slug>"
             );
         };
         let slug = slug.trim();
         if slug.is_empty() {
-            bail!("rule action `{text}` names no manager: write manager:<slug>");
+            bail!("rule action `{text}` names no task: write {form}:<slug>");
         }
-        Ok(RuleAction::Manager(slug.to_string()))
+        Ok(RuleAction::Slug(slug.to_string()))
     }
 }
 
@@ -651,7 +666,7 @@ impl std::fmt::Display for RuleAction {
             RuleAction::Task => f.write_str("task"),
             RuleAction::Review => f.write_str("review"),
             RuleAction::Notify => f.write_str("notify"),
-            RuleAction::Manager(slug) => write!(f, "manager:{slug}"),
+            RuleAction::Slug(slug) => write!(f, "task:{slug}"),
         }
     }
 }
@@ -664,8 +679,37 @@ impl Serialize for RuleAction {
 
 impl<'de> Deserialize<'de> for RuleAction {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        RuleAction::parse(&text).map_err(|e| serde::de::Error::custom(format!("{e:#}")))
+        use serde::de::Error;
+        /// The inline table form: exactly one of the two keys.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Table {
+            task: Option<String>,
+            manager: Option<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Form {
+            Text(String),
+            Table(Table),
+        }
+        let text = match Form::deserialize(deserializer)? {
+            Form::Text(text) => text,
+            Form::Table(Table {
+                task: Some(slug),
+                manager: None,
+            }) => format!("task:{slug}"),
+            Form::Table(Table {
+                task: None,
+                manager: Some(slug),
+            }) => format!("manager:{slug}"),
+            Form::Table(_) => {
+                return Err(D::Error::custom(
+                    "rule action table needs exactly one of `task` or `manager`: write { task = \"<slug>\" }",
+                ));
+            }
+        };
+        RuleAction::parse(&text).map_err(|e| D::Error::custom(format!("{e:#}")))
     }
 }
 
@@ -2591,11 +2635,11 @@ action = "task"
         let config: Config = toml::from_str(text).unwrap();
         assert_eq!(
             config.assistant.rules[0].action,
-            RuleAction::Manager("backend".into())
+            RuleAction::Slug("backend".into())
         );
-        // Written back as it was read.
+        // `manager:` is an alias: written back as `task:`.
         let out = toml::to_string_pretty(&config).unwrap();
-        assert!(out.contains("action = \"manager:backend\""), "{out}");
+        assert!(out.contains("action = \"task:backend\""), "{out}");
         let again: Config = toml::from_str(&out).unwrap();
         assert_eq!(again.assistant.rules, config.assistant.rules);
         for action in ["assistant", "task", "review", "notify"] {
@@ -2604,11 +2648,92 @@ action = "task"
 
         // A manager with no slug is an error, as is an action plete does
         // not know.
-        for bad in ["manager:", "manager: ", "manager", "Manager:api", "bogus"] {
+        for bad in [
+            "manager:",
+            "manager: ",
+            "task:",
+            "task: ",
+            "manager",
+            "Manager:api",
+            "Task:x",
+            "bogus",
+        ] {
             let text = format!("[[assistant.rules]]\naction = \"{bad}\"\n");
             assert!(toml::from_str::<Config>(&text).is_err(), "{bad}");
         }
         let err = RuleAction::parse("manager: ").unwrap_err();
-        assert!(format!("{err:#}").contains("names no manager"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("names no task: write manager:<slug>"),
+            "{err:#}"
+        );
+        let err = RuleAction::parse("task:").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("names no task: write task:<slug>"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn a_rule_action_has_three_spellings_for_a_task() {
+        let text = r#"
+[[assistant.rules]]
+action = { task = "x" }
+[[assistant.rules]]
+action = "task:x"
+[[assistant.rules]]
+action = "manager:x"
+[[assistant.rules]]
+action = { manager = "x" }
+[[assistant.rules]]
+action = "task"
+"#;
+        let config: Config = toml::from_str(text).unwrap();
+        let actions: Vec<_> = config
+            .assistant
+            .rules
+            .iter()
+            .map(|r| r.action.clone())
+            .collect();
+        for action in &actions[..4] {
+            assert_eq!(action, &RuleAction::Slug("x".into()));
+        }
+        assert_eq!(actions[4], RuleAction::Task);
+
+        for bad in [
+            "action = { task = \"\" }",
+            "action = { task = \"a\", manager = \"b\" }",
+            "action = { foo = \"x\" }",
+            "action = {}",
+        ] {
+            let text = format!("[[assistant.rules]]\n{bad}\n");
+            assert!(toml::from_str::<Config>(&text).is_err(), "{bad}");
+        }
+
+        // The old non-slug actions round-trip untouched.
+        let text = "[[assistant.rules]]\nrepos = [\"a/b\"]\naction = \"review\"\n";
+        let config: Config = toml::from_str(text).unwrap();
+        let out = toml::to_string_pretty(&config).unwrap();
+        assert!(
+            out.contains("action = \"review\"") && !out.contains("authors"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_rule_may_filter_on_authors_and_reasons() {
+        let text = r#"
+[[assistant.rules]]
+on = ["review_requested"]
+authors = ["dependabot[bot]"]
+reasons = ["review_requested"]
+action = { task = "pr-reviewer" }
+"#;
+        let config: Config = toml::from_str(text).unwrap();
+        let rule = &config.assistant.rules[0];
+        assert_eq!(rule.authors, ["dependabot[bot]"]);
+        assert_eq!(rule.reasons, ["review_requested"]);
+        let out = toml::to_string_pretty(&config).unwrap();
+        let again: Config = toml::from_str(&out).unwrap();
+        assert_eq!(again.assistant.rules, config.assistant.rules);
     }
 }

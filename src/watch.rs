@@ -112,6 +112,11 @@ pub struct Event {
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<String>,
+    /// Who wrote the PR or issue, where the poll already held it (SPEC
+    /// decision 1: no extra GitHub calls); otherwise unknown, and a rule
+    /// with `authors` does not match it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
     /// What happened, in a few words: GitHub's notification reason, or what
     /// plete saw change.
     pub reason: String,
@@ -246,6 +251,7 @@ fn notification_event(n: &Notification, kind: EventKind, now: i64) -> Event {
         title: n.subject.title.clone(),
         url,
         actor: None,
+        author: None,
         reason: n.reason.clone(),
         at: github::parse_timestamp(&n.updated_at).unwrap_or(now),
     }
@@ -707,6 +713,7 @@ pub fn diff_checks(
             };
             events.push(Event {
                 kind,
+                author: pr.author.clone(),
                 reason: format!("checks {verdict} on {short}"),
                 ..checked_event(&current, now)
             });
@@ -735,6 +742,7 @@ fn checked_event(pr: &PrCheck, now: i64) -> Event {
         title: pr.title.clone(),
         url: pr.url.clone(),
         actor: None,
+        author: None,
         reason: String::new(),
         at: now,
     }
@@ -785,6 +793,7 @@ pub fn diff_project(
             title: title.to_string(),
             url: content["url"].as_str().unwrap_or_default().to_string(),
             actor: None,
+            author: None,
             reason,
             at: now,
         });
@@ -821,9 +830,31 @@ pub fn repo_matches(pattern: &str, repo: &str) -> bool {
     part(p_owner, owner) && part(p_name, name)
 }
 
+/// Whether `text` is `pattern`, ignoring case, with `*` for any run of
+/// characters.
+fn glob_matches(pattern: &str, text: &str) -> bool {
+    fn glob(p: &[u8], t: &[u8]) -> bool {
+        match p.split_first() {
+            None => t.is_empty(),
+            Some((b'*', rest)) => (0..=t.len()).any(|i| glob(rest, &t[i..])),
+            Some((c, rest)) => t.first() == Some(c) && glob(rest, &t[1..]),
+        }
+    }
+    glob(
+        pattern.trim().to_ascii_lowercase().as_bytes(),
+        text.to_ascii_lowercase().as_bytes(),
+    )
+}
+
 fn rule_matches(rule: &Rule, event: &Event) -> bool {
     (rule.on.is_empty() || rule.on.contains(&event.kind))
         && (rule.repos.is_empty() || rule.repos.iter().any(|p| repo_matches(p, &event.repo)))
+        && (rule.authors.is_empty()
+            || event
+                .author
+                .as_deref()
+                .is_some_and(|a| rule.authors.iter().any(|p| glob_matches(p, a))))
+        && (rule.reasons.is_empty() || rule.reasons.iter().any(|p| glob_matches(p, &event.reason)))
 }
 
 /// What happens to `event`: the action of the first rule it matches, and a
@@ -984,21 +1015,15 @@ fn owning_review(app: &App, event: &Event) -> Result<Option<ReviewRecord>> {
         .find(|r| r.pr_number == number && repo_id_is(&r.repo_id, &event.repo)))
 }
 
-/// The manager a rule names by `slug`, when it is an active one. By slug
-/// alone: a task's name is no key here, since a manager writes the names
-/// of the tasks it makes.
-fn watched_manager(app: &App, slug: &str) -> Result<Option<TaskRecord>> {
-    let Some(task) = app
+/// The task a rule names by `slug`, when it is an active one of any
+/// profile. By slug alone: a task's name is no key here, since a manager
+/// writes the names of the tasks it makes. A paused task is delivered to
+/// as `messages::deliver` does any: the message is queued.
+fn watched_task(app: &App, slug: &str) -> Result<Option<TaskRecord>> {
+    Ok(app
         .db
         .get_task_by_slug(slug)?
-        .filter(|t| t.state == TaskState::Active)
-    else {
-        return Ok(None);
-    };
-    // A manager now is a task started as the planner, as every one was made.
-    let planner = task.kind == TaskKind::Work
-        && app.db.task_agent(&task.id)?.as_deref() == Some(crate::commands::manager::PLANNER);
-    Ok(planner.then_some(task))
+        .filter(|t| t.state == TaskState::Active && t.kind == TaskKind::Work))
 }
 
 /// Whether the index's repo id (`github.com/acme/api`) is `repo`
@@ -1019,7 +1044,6 @@ pub enum Sent {
     Task(String),
     /// A review's agent, by the review's slug.
     Review(String),
-    Manager(String),
     /// A review started for a review request, by the review's slug.
     ReviewStarted(String),
     Notified,
@@ -1031,14 +1055,13 @@ impl Sent {
             Sent::Assistant => "the assistant".to_string(),
             Sent::Task(slug) => format!("task {slug}"),
             Sent::Review(slug) => format!("review {slug}"),
-            Sent::Manager(slug) => format!("manager {slug}"),
             Sent::ReviewStarted(slug) => format!("review {slug} (started)"),
             Sent::Notified => "notified".to_string(),
         }
     }
 }
 
-/// Send each event where `rules` say. An event a task or a manager cannot
+/// Send each event where `rules` say. An event a task cannot
 /// be given goes to the assistant; one the assistant cannot be given is
 /// notified instead, so none is lost; so is one left waiting for an agent
 /// that could not be started, so the user knows.
@@ -1046,7 +1069,7 @@ pub fn dispatch(app: &App, rules: &[Rule], events: &[Event]) -> Vec<Sent> {
     let mut sent = vec![Sent::Notified; events.len()];
     let mut held = vec![false; events.len()];
     let mut for_assistant = Vec::new();
-    let mut for_managers: BTreeMap<String, Vec<(usize, &Event)>> = BTreeMap::new();
+    let mut for_tasks: BTreeMap<String, Vec<(usize, &Event)>> = BTreeMap::new();
     // The signed-in login, asked for once and only if a review rule needs it.
     let mut me: Option<Result<String, String>> = None;
     for (i, event) in events.iter().enumerate() {
@@ -1058,7 +1081,7 @@ pub fn dispatch(app: &App, rules: &[Rule], events: &[Event]) -> Vec<Sent> {
                 AutoReview::Assistant => for_assistant.push((i, event)),
             },
             RuleAction::Assistant => for_assistant.push((i, event)),
-            RuleAction::Manager(slug) => for_managers.entry(slug).or_default().push((i, event)),
+            RuleAction::Slug(slug) => for_tasks.entry(slug).or_default().push((i, event)),
             RuleAction::Task => match owning_task(app, event) {
                 Ok(Some(task)) => {
                     let dir = tasks::task_dir(app, &task);
@@ -1115,43 +1138,44 @@ pub fn dispatch(app: &App, rules: &[Rule], events: &[Event]) -> Vec<Sent> {
             },
         }
     }
-    for (slug, theirs) in &for_managers {
-        let manager = match watched_manager(app, slug) {
-            Ok(Some(manager)) => manager,
+    for (slug, theirs) in &for_tasks {
+        let target = match watched_task(app, slug) {
+            Ok(Some(target)) => target,
             Ok(None) => {
                 eprintln!(
-                    "plete: a rule names manager:{slug}, and no active manager has that slug; \
+                    "plete: a rule names task:{slug}, and no active task has that slug; \
                      handing its events to the assistant"
                 );
                 for_assistant.extend_from_slice(theirs);
                 continue;
             }
             Err(e) => {
-                eprintln!("plete: could not look for manager {slug}: {e:#}");
+                eprintln!("plete: could not look for task {slug}: {e:#}");
                 for_assistant.extend_from_slice(theirs);
                 continue;
             }
         };
-        let dir = tasks::task_dir(app, &manager);
+        let dir = tasks::task_dir(app, &target);
         // It may be started for them, through the start gate: the user's
         // rule is there so that it acts on them.
-        let agent = TmuxAgent::new(app, &manager);
+        let agent = TmuxAgent::new(app, &target);
         for (text, carried) in batched(MANAGER_HEAD, theirs) {
             let meta = watch_meta(events, &carried);
             // Rendered quietly, a batch is a line, kept whole for `plete show`.
-            let meta = messages::number_if_quiet(app, Role::Planner, &dir, Some(meta), &text)
-                .unwrap_or(None);
+            let meta =
+                messages::number_if_quiet(app, tasks::role(app, &target), &dir, Some(meta), &text)
+                    .unwrap_or(None);
             match messages::deliver(&dir, &agent, &text, Sender::Agent, meta) {
                 Ok(delivered) => {
                     for &i in &carried {
-                        sent[i] = Sent::Manager(manager.slug.clone());
+                        sent[i] = Sent::Task(target.slug.clone());
                         held[i] = still_notified(delivered);
                     }
                 }
                 Err(e) => {
                     eprintln!(
-                        "plete: could not tell manager {}: {e:#}; handing to the assistant",
-                        manager.slug
+                        "plete: could not tell task {}: {e:#}; handing to the assistant",
+                        target.slug
                     );
                     for_assistant.extend(carried.iter().map(|&i| (i, &events[i])));
                 }
@@ -2238,6 +2262,7 @@ mod tests {
             branch: format!("branch-{number}"),
             sha: sha.into(),
             checks: checks.map(str::to_string),
+            author: Some("me".into()),
         }
     }
 
@@ -2963,6 +2988,7 @@ mod tests {
             title: "t".into(),
             url: String::new(),
             actor: None,
+            author: None,
             reason: String::new(),
             at: 0,
         }
@@ -2972,6 +2998,8 @@ mod tests {
         Rule {
             on: on.to_vec(),
             repos: repos.iter().map(|r| r.to_string()).collect(),
+            authors: Vec::new(),
+            reasons: Vec::new(),
             action,
         }
     }
@@ -3006,7 +3034,7 @@ mod tests {
             rule(
                 &[EventKind::Mention],
                 &["acme/web"],
-                RuleAction::Manager("api".into()),
+                RuleAction::Slug("api".into()),
             ),
         ];
         let decide_for = |kind, repo| decide(&rules, &event(kind, repo));
@@ -3032,7 +3060,7 @@ mod tests {
         );
         assert_eq!(
             decide_for(EventKind::Mention, "acme/web"),
-            RuleAction::Manager("api".into())
+            RuleAction::Slug("api".into())
         );
         assert_eq!(
             decide(&[], &event(EventKind::CiFailed, "a/b")),
@@ -3206,7 +3234,7 @@ mod tests {
         let (text, _) = batched(MANAGER_HEAD, &[(0, &ev)]).remove(0);
         let unfenced = text.split("<github-event").next().unwrap();
         assert_eq!(unfenced, format!("{MANAGER_HEAD}\n\n"));
-        assert_eq!(Sent::Manager("api".into()).describe(), "manager api");
+        assert_eq!(Sent::Task("api".into()).describe(), "task api");
     }
 
     #[test]
@@ -3331,9 +3359,9 @@ mod tests {
                 Sent::Notified,
                 Sent::Task("fix".into()),
                 Sent::Notified,
-                Sent::Manager("api".into()),
+                Sent::Task("api".into()),
             ]),
-            "5 new GitHub events: 1 to manager api, 2 notified, 1 to task fix, 1 to the assistant"
+            "5 new GitHub events: 2 notified, 1 to task api, 1 to task fix, 1 to the assistant"
         );
     }
 
@@ -3548,11 +3576,11 @@ mod tests {
         assert!(owning_review(&app, &ev).unwrap().is_none());
     }
 
-    /// A rule's `manager:<slug>` is an active manager's slug, and nothing
-    /// else: not a worker, not an archived manager, and not a task whose
-    /// name, which a manager writes, reads as that slug.
+    /// A rule's `task:<slug>` is an active task's slug, of any profile, and
+    /// nothing else: not an archived task, and not a task whose name, which
+    /// a manager writes, reads as that slug.
     #[test]
-    fn a_rule_finds_its_manager_by_slug_alone() {
+    fn a_rule_finds_its_task_by_slug_alone() {
         use crate::db::tasks::RunState;
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().canonicalize().unwrap();
@@ -3582,6 +3610,7 @@ mod tests {
             task("old", "old", TaskKind::Work),
             task("w", "w", TaskKind::Work),
             task("squat", "fe", TaskKind::Work),
+            task("asst", "asst", TaskKind::Assistant),
         ] {
             app.db.insert_task(&t).unwrap();
         }
@@ -3589,16 +3618,184 @@ mod tests {
             .set_task_state("id-old", TaskState::Archived)
             .unwrap();
         app.db.set_task_agent("id-api", "planner").unwrap();
-        let found = |slug: &str| watched_manager(&app, slug).unwrap().map(|t| t.slug);
+        let found = |slug: &str| watched_task(&app, slug).unwrap().map(|t| t.slug);
         assert_eq!(found("api").as_deref(), Some("api"));
         assert_eq!(found("old"), None);
-        assert_eq!(found("w"), None);
-        // A planner task is what a manager is now.
-        app.db.set_task_agent("id-w", "planner").unwrap();
+        // Any profile will do, or none.
+        assert_eq!(found("w").as_deref(), Some("w"));
+        app.db.set_task_agent("id-w", "worker").unwrap();
         assert_eq!(found("w").as_deref(), Some("w"));
         assert_eq!(found("fe"), None);
         assert_eq!(found("id-api"), None);
         assert_eq!(found("API"), None);
         assert_eq!(found("missing"), None);
+        // The assistant is no target: events reach it by the other rules.
+        assert_eq!(found("asst"), None);
+    }
+
+    /// A rule's `task:<slug>` reaches an active task of any profile: held
+    /// as any held task is, its message is queued, and `plete watch` says
+    /// `task <slug>`. A slug with no active task is not lost: see the next
+    /// test.
+    #[test]
+    fn a_task_rule_queues_for_a_paused_task_of_any_profile() {
+        use crate::db::tasks::RunState;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("plete");
+        std::fs::create_dir_all(&home).unwrap();
+        let home = home.canonicalize().unwrap();
+        let app = App {
+            config: crate::config::load_or_create(&home).unwrap(),
+            db: crate::db::Database::open(&crate::config::index_path(&home)).unwrap(),
+            new_home: None,
+            home,
+        };
+        let record = TaskRecord {
+            id: "id-rev".into(),
+            slug: "pr-reviewer".into(),
+            name: "pr-reviewer".into(),
+            project: None,
+            kind: TaskKind::Work,
+            state: TaskState::Active,
+            created_at: 0,
+            last_activity: 0,
+            parent_id: None,
+            placement: crate::placement::Placement::Local,
+            run_state: RunState::Run,
+            run_state_by: None,
+            max_children: None,
+        };
+        app.db.insert_task(&record).unwrap();
+        app.db.set_task_agent("id-rev", "worker").unwrap();
+        app.db
+            .set_run_state(
+                "id-rev",
+                RunState::Paused,
+                Some(&crate::db::tasks::Setter::User),
+            )
+            .unwrap();
+        let task = app.db.get_task_by_slug("pr-reviewer").unwrap().unwrap();
+        let task_dir = tasks::task_dir(&app, &task);
+        std::fs::create_dir_all(crate::tasks::marker_dir(&task_dir)).unwrap();
+
+        let rules = [Rule {
+            authors: vec!["Ada".into()],
+            ..rule(&[], &[], RuleAction::Slug("pr-reviewer".into()))
+        }];
+        let events = [Event {
+            author: Some("ada".into()),
+            ..event(EventKind::ReviewRequested, "acme/api")
+        }];
+        let sent = dispatch(&app, &rules, &events);
+        assert_eq!(sent, [Sent::Task("pr-reviewer".into())]);
+        assert_eq!(sent[0].describe(), "task pr-reviewer");
+        let inbox = std::fs::read_to_string(messages::inbox_path(&task_dir)).unwrap();
+        assert!(inbox.contains("acme/api"), "{inbox}");
+    }
+
+    /// With no active task of the slug the event is handed to the assistant,
+    /// not to the task rule's absent target.
+    #[test]
+    fn a_task_rule_with_no_active_task_falls_back_to_the_assistant() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("plete");
+        std::fs::create_dir_all(&home).unwrap();
+        let home = home.canonicalize().unwrap();
+        let app = App {
+            config: crate::config::load_or_create(&home).unwrap(),
+            db: crate::db::Database::open(&crate::config::index_path(&home)).unwrap(),
+            new_home: None,
+            home,
+        };
+        let rules = [rule(&[], &[], RuleAction::Slug("nobody".into()))];
+        let events = [event(EventKind::ReviewRequested, "acme/api")];
+        let sent = dispatch(&app, &rules, &events);
+        assert_ne!(sent, [Sent::Task("nobody".into())]);
+        assert!(
+            matches!(sent[0], Sent::Assistant | Sent::Notified),
+            "{sent:?}"
+        );
+    }
+
+    fn filtered(authors: &[&str], reasons: &[&str], action: RuleAction) -> Rule {
+        Rule {
+            authors: authors.iter().map(|a| a.to_string()).collect(),
+            reasons: reasons.iter().map(|r| r.to_string()).collect(),
+            ..rule(&[], &[], action)
+        }
+    }
+
+    #[test]
+    fn a_rule_may_filter_on_author_and_reason() {
+        let by = |author: Option<&str>, reason: &str| Event {
+            author: author.map(str::to_string),
+            reason: reason.into(),
+            ..event(EventKind::ReviewRequested, "acme/api")
+        };
+        let slug = |s: &str| RuleAction::Slug(s.into());
+        let rules = [
+            filtered(&["dependabot*"], &[], slug("bots")),
+            filtered(&[], &["Mention"], slug("mentions")),
+            Rule {
+                on: vec![EventKind::CiFailed],
+                repos: vec!["acme/*".into()],
+                ..filtered(&["Ada"], &["checks *"], slug("ada-ci"))
+            },
+            rule(&[], &[], RuleAction::Assistant),
+        ];
+        let go = |e: &Event| decide(&rules, e);
+        // An author's case and a `*` glob.
+        assert_eq!(go(&by(Some("Dependabot[bot]"), "")), slug("bots"));
+        assert_eq!(go(&by(Some("renovate[bot]"), "")), RuleAction::Assistant);
+        // An author not known never matches a rule that names one; a rule
+        // that names none takes it.
+        assert_eq!(go(&by(None, "")), RuleAction::Assistant);
+        // Reasons, case-insensitively; empty means any.
+        assert_eq!(go(&by(None, "mention")), slug("mentions"));
+        assert_eq!(go(&by(None, "assign")), RuleAction::Assistant);
+        // Everything given must match, and the first rule that does wins.
+        let ci = Event {
+            kind: EventKind::CiFailed,
+            ..by(Some("ada"), "checks failed on abc1234")
+        };
+        assert_eq!(go(&ci), slug("ada-ci"));
+        let other_kind = Event {
+            kind: EventKind::CiPassed,
+            ..ci.clone()
+        };
+        assert_eq!(go(&other_kind), RuleAction::Assistant);
+        let other_repo = Event {
+            repo: "me/web".into(),
+            ..ci.clone()
+        };
+        assert_eq!(go(&other_repo), RuleAction::Assistant);
+        let unknown = Event { author: None, ..ci };
+        assert_eq!(go(&unknown), RuleAction::Assistant);
+        // Nothing matches: notified.
+        assert_eq!(decide(&rules[..1], &by(None, "")), RuleAction::Notify);
+    }
+
+    /// Only an event made from what the poll already held has an author:
+    /// the user's own PRs' checks, not a notification (SPEC decision 1).
+    #[test]
+    fn only_a_checks_event_knows_its_author() {
+        let before: BTreeMap<String, PrCheck> =
+            diff_checks(None, &[pr("acme/api", 1, "aaa1111", Some("PENDING"))], 1).checks;
+        let diff = diff_checks(
+            Some(&before),
+            &[pr("acme/api", 1, "bbb2222", Some("FAILURE"))],
+            2,
+        );
+        assert_eq!(diff.events.len(), 1);
+        assert_eq!(diff.events[0].author.as_deref(), Some("me"));
+        // A notification has no PR in hand.
+        let n: Notification = serde_json::from_str(
+            r#"{"id":"1","reason":"review_requested","updated_at":"2026-01-01T00:00:00Z",
+            "subject":{"title":"t","url":"https://api.github.com/repos/acme/api/pulls/3","type":"PullRequest"},
+            "repository":{"full_name":"acme/api","html_url":"https://github.com/acme/api"}}"#,
+        )
+        .unwrap();
+        let e = notification_event(&n, EventKind::ReviewRequested, 5);
+        assert_eq!(e.author, None);
     }
 }

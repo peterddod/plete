@@ -1493,6 +1493,7 @@ also look at #7
                 title: title.into(),
                 url: format!("https://github.com/acme/api/pull/{number}"),
                 actor: Some("bob".into()),
+                author: None,
                 reason: String::new(),
                 at,
             },

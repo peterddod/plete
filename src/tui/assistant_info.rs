@@ -367,6 +367,7 @@ mod tests {
                 title: title.into(),
                 url: url.into(),
                 actor: None,
+                author: None,
                 reason: "review_requested".into(),
                 at,
             },
