@@ -126,9 +126,28 @@ pub struct Settings {
     /// Harness rules added for its agent, as `[permissions.task]`'s.
     #[serde(default, skip_serializing_if = "RoleRules::is_empty")]
     pub permissions: RoleRules,
+    /// How often its agent is woken when idle, as `15m` (s, m, h or d; at
+    /// least a minute), unless `--wake` names one; `plete watch` sends the
+    /// wake-ups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake: Option<String>,
+    /// When its agent's session is ended for a fresh one, while idle: after
+    /// so many turns, so many hours, or whichever comes first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotate: Option<Rotate>,
     /// Opts into a cached warm-up session ([`crate::warmup`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warmup: Option<crate::warmup::Config>,
+}
+
+/// `rotate` in a profile: `{ turns = 200, hours = 6 }`, either key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rotate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turns: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hours: Option<u32>,
 }
 
 /// `mcp` in a profile.
@@ -233,6 +252,21 @@ fn check(s: &Settings) -> Result<()> {
     }
     if let Some(color) = &s.color {
         parse_color(color).map_err(|e| anyhow::anyhow!("color: {e}"))?;
+    }
+    if let Some(wake) = &s.wake {
+        match crate::config::parse_wake(wake) {
+            Ok(Some(_)) => {}
+            Ok(None) => bail!("wake: leave it out for no wake-ups; `off` is for `--wake`"),
+            Err(e) => bail!("wake: {e}"),
+        }
+    }
+    if let Some(rotate) = &s.rotate {
+        if rotate.turns.is_none() && rotate.hours.is_none() {
+            bail!("rotate: give turns, hours or both");
+        }
+        if rotate.turns == Some(0) || rotate.hours == Some(0) {
+            bail!("rotate: turns and hours are at least 1");
+        }
     }
     if s.max_children == Some(0) {
         bail!("max_children = 0 allows nothing; give at least 1");
@@ -498,6 +532,8 @@ description = "What a task started as {name} is for"
 # budget_mode = "auto"             # on, off or auto, unless --budget-mode names it
 # max_children = 4                 # active tasks it may keep under it
 # pr = "draft"                     # auto, draft or ask
+# wake = "15m"                     # wake it when idle, via `plete watch`; --wake overrides
+# rotate = {{ turns = 200, hours = 6 }}   # a fresh session when idle, after either
 # skills = ["my-skill"]            # from this profile's skills/, the project's, or built-in
 # mcp = "{name}.mcp.json"          # MCP servers, a file beside this one
 # env = {{ RUST_LOG = "info" }}
@@ -734,6 +770,42 @@ mod tests {
         let (s, _) = parse("+++\nmodel = \"x\"\n+++\n").unwrap();
         assert_eq!(s.warmup, None);
         assert!(!toml::to_string(&s).unwrap().contains("warmup"));
+    }
+
+    #[test]
+    fn a_profile_may_set_wake_and_rotate() {
+        let (s, _) =
+            parse("+++\nwake = \"15m\"\nrotate = { turns = 200, hours = 6 }\n+++\n").unwrap();
+        assert_eq!(s.wake.as_deref(), Some("15m"));
+        assert_eq!(
+            s.rotate,
+            Some(Rotate {
+                turns: Some(200),
+                hours: Some(6)
+            })
+        );
+        let (s, _) = parse("+++\nrotate = { hours = 2 }\n+++\n").unwrap();
+        assert_eq!(s.rotate.unwrap().turns, None);
+        // Written back as read.
+        let text = toml::to_string(&s).unwrap();
+        assert!(
+            text.contains("hours = 2") && !text.contains("turns"),
+            "{text}"
+        );
+        for (front, why) in [
+            ("wake = \"30s\"", "the least is 1m"),
+            ("wake = \"soon\"", "no interval"),
+            ("wake = \"off\"", "leave it out"),
+            ("rotate = {}", "give turns, hours or both"),
+            ("rotate = { turns = 0 }", "at least 1"),
+            ("rotate = { hours = 0, turns = 5 }", "at least 1"),
+            ("rotate = { tokens = 5 }", "unknown field"),
+        ] {
+            let e = parse(&format!("+++\n{front}\n+++\n")).unwrap_err();
+            assert!(format!("{e:#}").contains(why), "{front}: {e:#}");
+        }
+        // Unknown keys are still refused.
+        assert!(parse("+++\nwakes = \"5m\"\n+++\n").is_err());
     }
 
     #[test]
@@ -997,5 +1069,61 @@ mod tests {
         assert!(s.description.unwrap().contains("docs"));
         let planner = builtin("planner").unwrap();
         assert_eq!(starter("p2", Some(&planner)).unwrap(), PLANNER);
+    }
+
+    /// The README's standing-agents recipe parses with the real types: the
+    /// profile's settings, and the rule block in a config.
+    #[test]
+    fn the_readmes_standing_agent_recipe_parses() {
+        let readme = include_str!("../README.md");
+        let section = readme
+            .split("#### Standing agents")
+            .nth(1)
+            .and_then(|rest| rest.split("\n### ").next())
+            .expect("a Standing agents section");
+        let fenced = |tag: &str| -> String {
+            let open = format!("```{tag}\n");
+            let rest = section.split(&open).nth(1).expect(tag);
+            rest.split("\n```").next().unwrap().to_string()
+        };
+        let (settings, body) = parse(&fenced("markdown")).unwrap();
+        assert_eq!(settings.model.as_deref(), Some("haiku"));
+        assert_eq!(
+            settings.allow.as_deref(),
+            Some(&["plete.read".to_string(), "pr.review".to_string()][..])
+        );
+        assert_eq!(settings.wake.as_deref(), Some("15m"));
+        assert_eq!(settings.budget_mode.as_deref(), Some("off"));
+        assert_eq!(
+            settings.rotate,
+            Some(Rotate {
+                turns: Some(200),
+                hours: Some(6)
+            })
+        );
+        assert!(body.contains("notes/STATE.md"));
+        let config: crate::config::Config = toml::from_str(&fenced("toml")).unwrap();
+        let rule = &config.assistant.rules[0];
+        assert_eq!(
+            rule.action,
+            crate::config::RuleAction::Slug("pr-reviewer".into())
+        );
+        assert_eq!(rule.authors, ["dependabot[bot]"]);
+        assert_eq!(rule.reasons, ["review_requested"]);
+    }
+
+    /// plete installs no standing-agent profile: only `default` and
+    /// `planner` ship, and a fresh home has none of the user's.
+    #[test]
+    fn plete_ships_no_standing_agent_profile() {
+        let (_dir, app) = app();
+        let (listed, broken) = list(&app, None);
+        assert!(broken.is_empty());
+        let mut names: Vec<_> = listed.iter().map(|p| p.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["default", "planner"]);
+        assert!(listed.iter().all(|p| p.settings.wake.is_none()));
+        assert!(listed.iter().all(|p| p.settings.rotate.is_none()));
+        assert!(!app.home.join("agents").exists());
     }
 }
