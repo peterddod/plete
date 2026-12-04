@@ -6799,8 +6799,13 @@ fn the_assistant_does_only_what_it_is_allowed_and_says_so() {
     let config = lab.home().join("config.toml");
     let mut root = lab.assistant_pane();
 
-    // Nothing is allowed until config.toml says so: refused, with what to
+    // `task.create` is on by default; denied here, it is refused, with what to
     // do about it, before anything is made.
+    std::fs::write(
+        &config,
+        "scan_roots = []\n[assistant]\ndeny = [\"task.create\"]\n",
+    )
+    .unwrap();
     let output = root.plete(&["task", "new", "fix-login"], &lab.home(), &env);
     assert!(!output.status.success());
     let stderr = stderr_of(&output);
@@ -7852,7 +7857,7 @@ fn chat_sets_up_the_assistant_and_runs_each_session_in_its_own_window() {
     let env = [("PLETE_TMUX", tmux_env.as_str()), ("PLETE_AGENT", "claude")];
     std::fs::write(
         lab.home().join("config.toml"),
-        "scan_roots = []\n[permissions]\nguards = true\n[assistant]\nallow = [\"task.create\", \"pr.comment\"]\n",
+        "scan_roots = []\n[permissions]\nguards = true\nforce_push = false\n[assistant]\nallow = [\"task.create\", \"pr.comment\"]\n",
     )
     .unwrap();
     succeeded(&lab.plete(&["ls"]));
@@ -10021,7 +10026,7 @@ fn the_assistant_stripping_its_environment_is_still_the_assistant() {
     let lab = StoreLab::new();
     std::fs::write(
         lab.home().join("config.toml"),
-        "scan_roots = []\n[assistant]\nallow = []\nnotify = false\n",
+        "scan_roots = []\n[assistant]\nallow = []\ndeny = [\"task.create\"]\nnotify = false\n",
     )
     .unwrap();
     let mut root = lab.assistant_pane();
@@ -10600,7 +10605,7 @@ fn a_root_worker_is_granted_and_budgeted_within_what_the_assistant_holds() {
         lab.home().join("config.toml"),
         // `notify = false` silences the assistant's own actions, never a
         // held grant (M9).
-        "scan_roots = []\n[permissions]\nguards = true\n[assistant]\nnotify = false\nallow = [\"task.create\", \
+        "scan_roots = []\n[permissions]\nguards = true\n[assistant]\nnotify = false\ndeny = [\"task.send\"]\nallow = [\"task.create\", \
          \"worktree.add\", \"manager.grant\", \"pr.merge\"]\n",
     )
     .unwrap();
@@ -10849,7 +10854,15 @@ fn only_a_caller_holding_repo_clone_clones_through_a_worktree() {
     let config = |allow: &str| {
         std::fs::write(
             lab.home().join("config.toml"),
-            format!("scan_roots = []\n[assistant]\nnotify = false\nallow = [{allow}]\n"),
+            format!(
+                "scan_roots = []\n[assistant]\nnotify = false\n{}allow = [{allow}]\n",
+                // On by default: denied until the test allows it.
+                if allow.contains("task.create") {
+                    ""
+                } else {
+                    "deny = [\"task.create\"]\n"
+                }
+            ),
         )
         .unwrap();
     };
@@ -11573,7 +11586,7 @@ fn manager_new_makes_a_manager_under_the_assistant_and_starts_it() {
     let lab = StoreLab::new();
     std::fs::write(
         lab.home().join("config.toml"),
-        "scan_roots = []\n[permissions]\nguards = true\n\
+        "scan_roots = []\n[permissions]\nguards = true\nforce_push = false\n\
          [assistant]\nallow = [\"task.create\", \"task.send\"]\n",
     )
     .unwrap();
@@ -11856,7 +11869,15 @@ fn the_assistant_makes_a_manager_only_with_task_create() {
     let config = |allow: &str| {
         std::fs::write(
             lab.home().join("config.toml"),
-            format!("scan_roots = []\n[assistant]\nnotify = false\nallow = [{allow}]\n"),
+            format!(
+                "scan_roots = []\n[assistant]\nnotify = false\n{}allow = [{allow}]\n",
+                // On by default: denied until the test allows it.
+                if allow.contains("create") {
+                    ""
+                } else {
+                    "deny = [\"task.create\"]\n"
+                }
+            ),
         )
         .unwrap();
     };
