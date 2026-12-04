@@ -109,7 +109,8 @@ fn message(app: &App, caller: &Caller, id: i64) -> Result<Option<String>> {
         {
             let text = match caller {
                 Caller::User => printable_text(&found.message),
-                _ => found.message,
+                // What others wrote is data to an agent, as a report is.
+                _ => crate::manager::fence::fence_message(&found.from, &found.message),
             };
             return Ok(Some(format!(
                 "m{} {} from {} {}\n{}\n",
@@ -249,7 +250,13 @@ mod tests {
         app.config.assistant.allow = vec!["plete.read".into()];
         // Another subtree's report, and a message in another task's inbox.
         assert!(shown(&app, &sib, "r1").unwrap().contains("r1 done"));
-        assert!(shown(&app, &sib, "m2").unwrap().contains("to the manager"));
+        let message = shown(&app, &sib, "m2").unwrap();
+        assert!(message.contains("to the manager"), "{message}");
+        // Another's message comes fenced as untrusted, as a report does.
+        assert!(
+            message.contains("<plete-message from=") && message.contains("untrusted=\"true\""),
+            "{message}"
+        );
         // Only the task holding it.
         assert!(shown(&app, &as_node(&app, "m"), "r2").is_err());
     }

@@ -2158,8 +2158,8 @@ pub fn last(app: &App, name: &str, count: usize, json: bool) -> Result<()> {
         key: name.to_string(),
         exact: false,
     };
-    let (caller, task) = permissions::resolve_target(app, &target)?;
-    permissions::in_scope(app, &caller, permissions::Verb::TaskLast, &task)?;
+    let caller = permissions::caller(app)?;
+    let task = permissions::target_of(app, &caller, permissions::Verb::TaskLast, &target)?;
     let names_for = names_for(app, &caller)?;
     let named = shown_name(names_for.as_deref(), &task).is_some();
     let called = shown_name(names_for.as_deref(), &task).unwrap_or(&task.slug);
