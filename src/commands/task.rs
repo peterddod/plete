@@ -2634,7 +2634,10 @@ mod tests {
         assert!(e(parent_as(&app, &Caller::User, "m", "c")).contains("cannot move under itself"));
         // Exact: a prefix of `old` does not name it.
         let prefix = e(parent_as(&app, &Caller::User, "c", "ol"));
-        assert!(prefix.contains("ol"), "{prefix}");
+        assert!(
+            prefix.contains("ol") && !prefix.contains("archived"),
+            "{prefix}"
+        );
         assert_eq!(parent_of(&app, "c"), m.id);
         // An archived parent takes nothing.
         assert!(e(parent_as(&app, &Caller::User, "c", "old")).contains("is archived"));
@@ -2709,6 +2712,8 @@ mod tests {
         project_as(&app, &Caller::User, "c", "none", false).unwrap();
         assert_eq!(project_of("c"), None);
         project_as(&app, &Caller::User, "c", "none", false).unwrap();
+        let held = std::fs::read_to_string(tasks::task_dir(&app, &c).join("AGENTS.md")).unwrap();
+        assert_eq!(held, "mine\n");
     }
 
     /// Task `t` (under the assistant) holding acme/widget#12, `closed` or
