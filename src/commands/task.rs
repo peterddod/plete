@@ -2143,6 +2143,39 @@ pub fn resync(app: &App, name: &str, force: bool) -> Result<()> {
     Ok(())
 }
 
+/// Move the task to another project, or to none: the old project's files
+/// leave it, unless it changed them (or `force`), and the new project's are
+/// copied in. Tasks made under it later start from the new project.
+pub fn project(app: &App, name: &str, project: &str, force: bool) -> Result<()> {
+    let task = permissions::scoped_target(
+        app,
+        Verb::TaskProject,
+        Target::Key {
+            key: name.to_string(),
+            exact: false,
+        },
+    )?;
+    let called = called(app, &task);
+    let to = (project != "none").then_some(project);
+    let (removed, added) = projects::switch(app, &task, to, force)?;
+    for rel in &removed.removed {
+        eprintln!("plete: removed {rel}");
+    }
+    for rel in &added.written {
+        eprintln!("plete: added {rel}");
+    }
+    warn_all(&removed.kept);
+    warn_all(&added.notes());
+    if !removed.kept.is_empty() && !force {
+        eprintln!("plete: pass --force to delete the task's changed copies too");
+    }
+    match to {
+        Some(to) => eprintln!("plete: task {called} is now in project {to}"),
+        None => eprintln!("plete: task {called} is no longer in a project"),
+    }
+    Ok(())
+}
+
 /// The task's PR history, after asking GitHub for news of it — unless
 /// `offline`, or there is no `gh`, when it is what was last recorded.
 pub fn prs(app: &App, name: Option<&str>, offline: bool) -> Result<()> {

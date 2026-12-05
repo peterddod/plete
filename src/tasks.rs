@@ -3397,6 +3397,85 @@ mod tests {
         assert!(app.db.get_task_by_slug("c4").unwrap().is_none());
     }
 
+    /// Moving a task to another project swaps the files the old one gave
+    /// for the new one's, leaving the task's own; `none` only removes. A
+    /// task made under it afterwards starts from the project it is in now.
+    #[test]
+    fn moving_a_task_between_projects_swaps_files_and_new_children_follow() {
+        let (_dir, app, _trunk) = manager_lab();
+        let project = |name: &str, rules: &str| {
+            let dir = app.home.join("projects").join(name);
+            std::fs::create_dir_all(dir.join("skills/s")).unwrap();
+            std::fs::write(dir.join("AGENTS.md"), rules).unwrap();
+            std::fs::write(dir.join("skills/s/SKILL.md"), name).unwrap();
+            std::fs::write(
+                dir.join("project.toml"),
+                "repos = [\"example.com/o/api\"]\n",
+            )
+            .unwrap();
+        };
+        project("web", "web rules\n");
+        project("ops", "ops rules\n");
+        let m = app.db.get_task("m-id").unwrap().unwrap();
+        let dir = task_dir(&app, &m);
+        let read = |rel: &str| std::fs::read_to_string(dir.join(rel)).unwrap();
+        std::fs::write(dir.join("mine.md"), "mine\n").unwrap();
+        let project_of = || app.db.get_task("m-id").unwrap().unwrap().project;
+
+        projects::switch(&app, &m, Some("web"), false).unwrap();
+        assert_eq!(project_of().as_deref(), Some("web"));
+        assert_eq!(read("AGENTS.md"), "web rules\n");
+
+        // Missing project: nothing changes.
+        assert!(projects::switch(&app, &m, Some("nope"), false).is_err());
+        assert_eq!(project_of().as_deref(), Some("web"));
+        assert_eq!(read("AGENTS.md"), "web rules\n");
+
+        let (removed, added) = projects::switch(&app, &m, Some("ops"), false).unwrap();
+        assert!(removed.removed.contains(&"AGENTS.md".to_string()));
+        assert!(added.written.contains(&"AGENTS.md".to_string()));
+        assert_eq!(project_of().as_deref(), Some("ops"));
+        assert_eq!(read("AGENTS.md"), "ops rules\n");
+        assert_eq!(read(".claude/skills/s/SKILL.md"), "ops");
+        assert_eq!(read("mine.md"), "mine\n");
+
+        // A new child follows the column as it is now.
+        let d = Delegation {
+            parent: Some("m".into()),
+            ..Default::default()
+        };
+        let plan = plan_child(&app, &Caller::User, TaskKind::Work, "kid", &d, None).unwrap();
+        let kid = create(
+            &app,
+            &NewTask {
+                name: "kid",
+                project: None,
+                repos: &[],
+                branch: None,
+                child: Some((&Caller::User, &plan)),
+                inherit_project: true,
+            },
+        )
+        .unwrap()
+        .task;
+        assert_eq!(kid.project.as_deref(), Some("ops"));
+        assert_eq!(app.db.list_task_worktrees(&kid.id).unwrap().len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(task_dir(&app, &kid).join("AGENTS.md")).unwrap(),
+            "ops rules\n"
+        );
+
+        // `none`: files gone, edited ones kept, the column cleared.
+        std::fs::write(dir.join("AGENTS.md"), "edited\n").unwrap();
+        let (removed, _) = projects::switch(&app, &m, None, false).unwrap();
+        assert_eq!(removed.removed, [".claude/skills/s/SKILL.md"]);
+        assert_eq!(removed.kept.len(), 1, "{:?}", removed.kept);
+        assert_eq!(project_of(), None);
+        assert_eq!(read("AGENTS.md"), "edited\n");
+        assert!(!dir.join(".claude/skills/s").exists());
+        assert_eq!(read("mine.md"), "mine\n");
+    }
+
     /// A child gets `[managers] worker_default` (every capability unless
     /// set), and its brief names who made it; a top-level task gets
     /// neither.

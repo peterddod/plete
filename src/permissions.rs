@@ -86,8 +86,8 @@ pub const CAPABILITIES: &[Capability] = &[
     cap("task.delete", "delete tasks", &["plete task delete"]),
     cap(
         "task.resync",
-        "copy project files into tasks again",
-        &["plete task resync"],
+        "copy project files into tasks again, or move tasks to another project",
+        &["plete task resync", "plete task project"],
     ),
     cap(
         "worktree.add",
@@ -967,6 +967,10 @@ fn task_gate(command: &TaskCommands) -> Gate {
             "task.resync",
             format!("copied project files into task {name} again"),
         ),
+        TaskCommands::Project { name, project, .. } => needs(
+            "task.resync",
+            format!("moved task {name} to project {project}"),
+        ),
         // Each checks who asks and shows only what it may see.
         TaskCommands::Tree { .. } => Gate::Free,
         TaskCommands::Subtree(command) => tree_gate(command),
@@ -1840,6 +1844,7 @@ pub enum Verb {
     TaskUnarchive,
     TaskDelete,
     TaskResync,
+    TaskProject,
     TaskWake,
     TaskNew,
     ManagerNew,
@@ -1883,6 +1888,7 @@ impl Verb {
             Verb::TaskUnarchive => "task unarchive",
             Verb::TaskDelete => "task delete",
             Verb::TaskResync => "task resync",
+            Verb::TaskProject => "task project",
             Verb::TaskWake => "task wake",
             Verb::TaskNew => "task new",
             Verb::ManagerNew => "manager new",
@@ -1914,7 +1920,8 @@ impl Verb {
             | Verb::TaskArchive
             | Verb::TaskUnarchive
             | Verb::TaskDelete
-            | Verb::TaskResync => Reach::Below,
+            | Verb::TaskResync
+            | Verb::TaskProject => Reach::Below,
             Verb::TaskNew | Verb::ManagerNew => Reach::Parent,
             Verb::ManagerShow
             | Verb::ManagerGrant
@@ -2064,6 +2071,7 @@ fn node_scope(command: Option<&Commands>) -> Option<Scope> {
                 },
             ),
             TaskCommands::Resync { name, .. } => verb(Verb::TaskResync, key(name)),
+            TaskCommands::Project { name, .. } => verb(Verb::TaskProject, key(name)),
             TaskCommands::Wake { name, .. } => verb(Verb::TaskWake, key(name)),
             TaskCommands::Tree { .. } => Some(Scope::Listed),
             TaskCommands::Subtree(command) => tree_scope(command),
@@ -3055,6 +3063,7 @@ mod tests {
                 line(&["task", "delete", "{}", "--reparent"]),
             ),
             (Verb::TaskResync, line(&["task", "resync", "{}"])),
+            (Verb::TaskProject, line(&["task", "project", "{}", "none"])),
             (Verb::TaskWake, line(&["task", "wake", "{}", "15m"])),
             (Verb::TaskNew, line(&["task", "new", "x", "--parent", "{}"])),
             (
@@ -3278,6 +3287,7 @@ mod tests {
                 | Verb::TaskUnarchive
                 | Verb::TaskDelete
                 | Verb::TaskResync
+                | Verb::TaskProject
                 | Verb::ManagerShow
                 | Verb::ManagerGrant
                 | Verb::ManagerBudget
@@ -3495,6 +3505,7 @@ mod tests {
             &["task", "delete", "sib"],
             &["task", "open", "sib"],
             &["task", "resync", "sib"],
+            &["task", "project", "sib", "none"],
             &["task", "wake", "sib", "15m"],
             &["task", "last", "sib"],
             &["task", "path", "top"],
@@ -3626,6 +3637,7 @@ mod tests {
             (&["task", "prs"], true),
             (&["task", "last", "x"], true),
             (&["task", "resync", "x"], true),
+            (&["task", "project", "x", "none"], true),
             (&["task", "wake", "x"], true),
             (&["task", "wake", "x", "15m"], true),
             (&["agents"], true),
@@ -3788,6 +3800,7 @@ mod tests {
                     "task.send" if *command == "plete task send" => args.extend(["x", "hi"]),
                     "task.grant" if command.ends_with(" grant") => args.extend(["x", "task.send"]),
                     "task.grant" => args.extend(["x", "+1h"]),
+                    "task.resync" if command.ends_with(" project") => args.extend(["x", "none"]),
                     "worktree.add" | "worktree.rm" | "repo.clone" => args.push("x"),
                     "review.start" | "pr.merge" => args.push("1"),
                     "project.read" | "repo.sync" | "repo.import" | "shell.install"

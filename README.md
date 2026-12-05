@@ -592,7 +592,10 @@ A project is a template for tasks, in `~/.plete/projects/<name>`: a
 `AGENTS.md` with instructions for the agent, and `skills/`. `plete task new
 --project <name>` copies the instructions and skills into the new task — a
 snapshot — and `plete task resync` brings them up to date later, keeping any file
-the task changed. `plete task new --agent planner --project <name>` starts a planner from one
+the task changed. `plete task project <task> <project|none>` moves a task to another
+project (or out of its project): the old project's files are removed unless the task
+changed them (`--force` removes those too), the new project's are copied in, and
+tasks made under it later start from the new project. `plete task new --agent planner --project <name>` starts a planner from one
 like any task, and tasks made under it default to the same project.
 
 ```bash
@@ -4104,7 +4107,7 @@ push = false    # keep what is sent to it for `plete brief` (the default)
 ```
 
 The capabilities: `task.create`, `task.open`, `task.send`, `task.archive`,
-`task.unarchive`, `task.delete`, `task.resync`, `worktree.add`, `worktree.rm`,
+`task.unarchive`, `task.delete`, `task.resync` (also `plete task project`), `worktree.add`, `worktree.rm`,
 `review.start`, `project.read`, `project.create`, `project.delete`,
 `project.write` (the project's shared docs), `repo.clone`, `repo.import`, `repo.sync`, `shell.install`, `watch.install`,
 `pr.comment`, `pr.review`, `issue.create` (`plete task new --issue` with no number, and

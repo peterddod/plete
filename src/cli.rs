@@ -685,6 +685,17 @@ pub enum TaskCommands {
         force: bool,
     },
 
+    /// Move the task to another project, or `none` to take it out of its project
+    Project {
+        #[arg(add = ArgValueCandidates::new(task_candidates))]
+        name: String,
+        /// The project's name, or `none`
+        project: String,
+        /// Replace and delete copies the task has changed, too
+        #[arg(short, long)]
+        force: bool,
+    },
+
     /// The tree under the assistant
     Tree {
         /// Print JSON

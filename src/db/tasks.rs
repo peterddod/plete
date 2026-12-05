@@ -1325,6 +1325,19 @@ impl Database {
         Ok(())
     }
 
+    /// Set the project a task is made from, or `None` for no project
+    /// (`plete task project`).
+    pub fn set_task_project(&self, id: &str, project: Option<&str>) -> Result<()> {
+        let changed = self.conn().execute(
+            "UPDATE tasks SET project = ?2 WHERE id = ?1",
+            params![id, project],
+        )?;
+        if changed == 0 {
+            bail!("there is no task {id}");
+        }
+        Ok(())
+    }
+
     /// Make a task quiet, or not (`plete task quiet`): notify off, or not
     /// decided.
     pub fn set_task_quiet(&self, id: &str, quiet: bool) -> Result<()> {
