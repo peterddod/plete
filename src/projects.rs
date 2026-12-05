@@ -566,27 +566,34 @@ pub fn resync(app: &App, task: &TaskRecord, force: bool) -> Result<FileSync> {
 }
 
 /// Move a task to another project, or to none: the old project's files go
-/// (see [`remove_files`]), then the new one's are copied in. The new project
-/// is read first, so a missing one changes nothing. Returns what was removed
-/// and what was copied.
+/// (see [`remove_files`]), then the new one's are copied in, then the
+/// project is recorded, so a copy that fails leaves the old project and a
+/// second run repairs it. The new project is read first, so a missing one
+/// changes nothing. A file the task changed stays the task's, unless
+/// `force`, where the old project's file of that path is deleted and the new
+/// project's, if any, takes its place. Returns what was removed and what was
+/// copied, or `None` when the task is in `to` already.
 pub fn switch(
     app: &App,
     task: &TaskRecord,
     to: Option<&str>,
     force: bool,
-) -> Result<(FileSync, FileSync)> {
+) -> Result<Option<(FileSync, FileSync)>> {
+    if task.project.as_deref() == to {
+        return Ok(None);
+    }
     let project = to.map(|name| load(app, name)).transpose()?;
     let dir = tasks::task_dir(app, task);
     if !dir.is_dir() {
         bail!("the task directory {} is missing", dir.display());
     }
     let removed = remove_files(&dir, force)?;
-    app.db.set_task_project(&task.id, to)?;
     let added = match &project {
-        Some(project) => copy_files(project, &dir, false)?,
+        Some(project) => copy_files(project, &dir, force)?,
         None => FileSync::default(),
     };
-    Ok((removed, added))
+    app.db.set_task_project(&task.id, to)?;
+    Ok(Some((removed, added)))
 }
 
 /// The files a task gets from a project, keyed by where they go in the task.

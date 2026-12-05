@@ -2149,48 +2149,66 @@ pub fn resync(app: &App, name: &str, force: bool) -> Result<()> {
 /// go to the new one, and grants are cut to what the new chain allows
 /// ([`tasks::plan_parent`]).
 pub fn parent(app: &App, name: &str, parent: &str) -> Result<()> {
-    let (caller, task) = permissions::resolve_target(
+    let caller = permissions::caller(app)?;
+    parent_as(app, &caller, name, parent)
+}
+
+/// [`parent`] as `caller`. A task or project literally named `none` cannot be
+/// named here: `none` is the assistant.
+fn parent_as(app: &App, caller: &Caller, name: &str, parent: &str) -> Result<()> {
+    let task = permissions::resolve(
         app,
+        caller,
         &Target::Key {
             key: name.to_string(),
             exact: false,
         },
     )?;
-    permissions::in_scope(app, &caller, Verb::TaskParent, &task)?;
-    let to = match parent {
-        "none" => app
+    permissions::in_scope(app, caller, Verb::TaskParent, &task)?;
+    let to = match (parent, caller) {
+        ("none", Caller::Node(node)) => bail!(
+            "task {} cannot move a task under `none`: that is the assistant, which is outside \
+             its subtree; name a task under it instead",
+            node.slug
+        ),
+        ("none", _) => app
             .db
             .get_task_by_slug(assistant::SLUG)?
             .context("there is no assistant to move the task under")?,
         _ => permissions::resolve(
             app,
-            &caller,
+            caller,
             &Target::Key {
                 key: parent.to_string(),
-                exact: false,
+                exact: true,
             },
         )?,
     };
-    let plan = tasks::plan_parent(app, &caller, &task, to)?;
-    // A sub-issue on GitHub stays where it is.
+    let plan = tasks::plan_parent(app, caller, &task, to)?;
     let old = match &task.parent_id {
         Some(id) => app.db.get_task(id)?,
         None => None,
     };
-    for node in [Some(&task), old.as_ref(), Some(&plan.to)]
-        .into_iter()
-        .flatten()
-    {
+    let to = plan.to.clone();
+    let lines = tasks::move_parent(app, caller, plan)?;
+    warn_all(&lines);
+    warn_all(&issue_notes(app, &[&task, &to], old.as_ref())?);
+    Ok(())
+}
+
+/// A sub-issue on GitHub stays where it is when its task moves: a line for
+/// each of `nodes` and the old parent that is linked to an issue.
+fn issue_notes(app: &App, nodes: &[&TaskRecord], old: Option<&TaskRecord>) -> Result<Vec<String>> {
+    let mut notes = Vec::new();
+    for node in nodes.iter().copied().chain(old) {
         if app.db.task_issue(&node.id)?.is_some() {
-            eprintln!(
-                "plete: task {} is linked to an issue; its GitHub sub-issues are not moved",
+            notes.push(format!(
+                "task {} is linked to an issue; its GitHub sub-issues are not moved",
                 node.slug
-            );
+            ));
         }
     }
-    let lines = tasks::move_parent(app, &caller, plan)?;
-    warn_all(&lines);
-    Ok(())
+    Ok(notes)
 }
 
 /// Move the task to another project, or to none: the old project's files
@@ -2205,9 +2223,18 @@ pub fn project(app: &App, name: &str, project: &str, force: bool) -> Result<()> 
             exact: false,
         },
     )?;
-    let called = called(app, &task);
+    let task_label = called(app, &task);
     let to = (project != "none").then_some(project);
-    let (removed, added) = projects::switch(app, &task, to, force)?;
+    let Some((removed, added)) = projects::switch(app, &task, to, force)? else {
+        eprintln!(
+            "plete: task {task_label} is already {}",
+            match to {
+                Some(to) => format!("in project {to}"),
+                None => "in no project".to_string(),
+            }
+        );
+        return Ok(());
+    };
     for rel in &removed.removed {
         eprintln!("plete: removed {rel}");
     }
@@ -2216,12 +2243,15 @@ pub fn project(app: &App, name: &str, project: &str, force: bool) -> Result<()> 
     }
     warn_all(&removed.kept);
     warn_all(&added.notes());
-    if !removed.kept.is_empty() && !force {
-        eprintln!("plete: pass --force to delete the task's changed copies too");
+    if !(removed.kept.is_empty() && added.kept.is_empty()) && !force {
+        eprintln!(
+            "plete: pass --force to delete the old project's changed copies and replace them \
+             with the new project's"
+        );
     }
     match to {
-        Some(to) => eprintln!("plete: task {called} is now in project {to}"),
-        None => eprintln!("plete: task {called} is no longer in a project"),
+        Some(to) => eprintln!("plete: task {task_label} is now in project {to}"),
+        None => eprintln!("plete: task {task_label} is no longer in a project"),
     }
     Ok(())
 }
@@ -2561,6 +2591,61 @@ mod tests {
         // An explicit --parent wins, said or not.
         assert_eq!(by(&Caller::User, 1, Some("x")), None);
         assert_eq!(by(&Caller::User, 1, Some("c")), None);
+    }
+
+    /// `plete task parent` through the command layer: `none` is the
+    /// assistant, for the user; an agent may not use it, nor move what is
+    /// outside it or under what is; `[tasks] max_depth` binds; a linked task
+    /// is said to be.
+    #[test]
+    fn task_parent_takes_none_as_the_assistant_and_keeps_an_agent_below_itself() {
+        let (_dir, mut app, m) = up_lab();
+        let root = app.db.get_assistant_task().unwrap().unwrap();
+        let parent_of = |app: &App, slug: &str| {
+            app.db
+                .get_task_by_slug(slug)
+                .unwrap()
+                .unwrap()
+                .parent_id
+                .unwrap()
+        };
+        let agent = Caller::Node(m.clone());
+        let e = |r: Result<()>| r.unwrap_err().to_string();
+        assert!(e(parent_as(&app, &agent, "c", "none")).contains("outside its subtree"));
+        let outside = e(parent_as(&app, &agent, "x", "c"));
+        assert!(
+            outside.contains("among task m and the tasks below it"),
+            "{outside}"
+        );
+        // Nor under what it cannot see.
+        let outside = e(parent_as(&app, &agent, "c", "x"));
+        assert!(
+            outside.contains("among task m and the tasks below it"),
+            "{outside}"
+        );
+        assert!(e(parent_as(&app, &Caller::User, "m", "c")).contains("cannot move under itself"));
+        // Exact: a prefix does not name the new parent.
+        assert!(parent_as(&app, &Caller::User, "c", "").is_err());
+        assert_eq!(parent_of(&app, "c"), m.id);
+
+        app.config.tasks.max_depth = Some(1);
+        assert!(e(parent_as(&app, &Caller::User, "c", "x")).contains("`[tasks] max_depth` is 1"));
+        app.config.tasks.max_depth = None;
+        parent_as(&app, &Caller::User, "c", "x").unwrap();
+        assert_eq!(parent_of(&app, "c"), "x-id");
+        parent_as(&app, &Caller::User, "c", "none").unwrap();
+        assert_eq!(parent_of(&app, "c"), root.id);
+        // An agent moves a task under itself.
+        parent_as(&app, &Caller::User, "c", "m").unwrap();
+        parent_as(&app, &agent, "c", "m").unwrap_err();
+        let x = app.db.get_task_by_slug("x").unwrap().unwrap();
+        let c = app.db.get_task_by_slug("c").unwrap().unwrap();
+        let notes = issue_notes(&app, &[&c, &x], Some(&m)).unwrap();
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(
+            notes[0].contains("task c is linked to an issue"),
+            "{notes:?}"
+        );
     }
 
     /// Task `t` (under the assistant) holding acme/widget#12, `closed` or

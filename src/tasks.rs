@@ -2783,6 +2783,11 @@ pub fn plan_move(
         to: to.id.clone(),
         deleting: deleting.as_ref().map(|d| d.id.clone()),
         fan_out: fan_out_of(app, &to)?,
+        max_depth: app.config.manager_policy()?.max_depth,
+        from: match deleting {
+            Some(_) => None,
+            None => movers.first().and_then(|m| m.parent_id.clone()),
+        },
         grants,
         setters,
     };
@@ -2828,6 +2833,11 @@ pub fn plan_parent(
             );
         }
     }
+    // As a new task under it is: a task under a task needs a harness that
+    // tells it how its tasks go.
+    if to.kind == TaskKind::Work {
+        manager_harness(AgentSpec::from_config(&app.config)?.harness)?;
+    }
     if to.id == task.id || app.db.is_strict_descendant(&to.id, &task.id)? {
         bail!(
             "{} is {} or below it; a task cannot move under itself",
@@ -2843,33 +2853,91 @@ pub fn plan_parent(
 
 /// Write the move `plan` ([`plan_parent`]) and tell those it concerns
 /// ([`after_move`]); the mover's open ask to its old parent is now its new
-/// parent's. Then every budget over the moved tasks is checked against the
-/// new chain, leaves first: a task already over a limit above it is paused
-/// now, unless its budget mode is off. Returns what to say.
+/// parent's. Then every budget over the moved active tasks is checked
+/// against the new chain, leaves first: a task held by a limit already used
+/// up is paused now, as after a charge, unless its budget mode is `off`,
+/// which is said too, as is a budget mode the new chain changed. Returns
+/// what to say.
 pub fn move_parent(app: &App, caller: &Caller, plan: MovePlan) -> Result<Vec<String>> {
+    let mut subtree = Vec::new();
+    for mover in &plan.movers {
+        subtree.extend(subtree_leaves_first(app, mover)?);
+    }
+    let before: Vec<(String, budget::Mode)> = subtree
+        .iter()
+        .map(|node| (node.id.clone(), budget::mode_or_on(app, node)))
+        .collect();
     let asks = app.db.apply_move(&plan.rows)?;
     let mut lines = after_move(app, caller, &plan, &asks);
-    for mover in &plan.movers {
-        let Some(mover) = app.db.get_task(&mover.id)? else {
-            continue;
+    lines.extend(recheck_budgets(app, &plan, &before));
+    Ok(lines)
+}
+
+/// What a moved subtree's budgets do under its new chain ([`move_parent`]).
+fn recheck_budgets(app: &App, plan: &MovePlan, before: &[(String, budget::Mode)]) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut owners = Vec::new();
+    for (id, was) in before {
+        let node = match app.db.get_task(id) {
+            Ok(Some(node)) => node,
+            _ => continue,
         };
-        for node in subtree_leaves_first(app, &mover)? {
-            match manager::budget::enforce(app, &node) {
-                Ok(manager::budget::Threshold::Hit100) => {
-                    manager::budget::report_blocked(app, &node);
-                    let (mode, _) = manager::budget::effective_mode(app, &node)?;
-                    lines.push(format!(
-                        "{} is held: a budget above it is used up (budget mode {})",
-                        node.slug,
-                        mode.as_str()
-                    ));
-                }
-                Ok(_) => {}
-                Err(e) => lines.push(format!("could not check {}'s budget: {e:#}", node.slug)),
+        let now = budget::mode_or_on(app, &node);
+        if now != *was {
+            let by = match budget::effective_mode(app, &node) {
+                Ok((_, budget::Source::Task(slug))) => format!("set by task {slug}"),
+                _ => "from `[budget] mode`".to_string(),
+            };
+            lines.push(format!(
+                "{}'s budget mode is {} now, not {} ({by})",
+                node.slug,
+                now.as_str(),
+                was.as_str()
+            ));
+        }
+        if node.state != TaskState::Active {
+            continue;
+        }
+        owners.push(node.clone());
+        match budget::enforce(app, &node) {
+            Ok(budget::Threshold::Hit100) => {
+                budget::report_blocked(app, &node);
+                lines.push(format!(
+                    "{} is held: a budget above it is used up (budget mode {}: {})",
+                    node.slug,
+                    now.as_str(),
+                    match now {
+                        budget::Mode::Auto => "a classifier may raise it",
+                        _ => "it stays held until the limit is raised and it is resumed",
+                    }
+                ));
             }
+            Ok(_) => {}
+            Err(e) => lines.push(format!("could not check {}'s budget: {e:#}", node.slug)),
         }
     }
-    Ok(lines)
+    // Limits used up under `off` hold nothing; say so.
+    owners.push(plan.to.clone());
+    if let Ok(above) = app.db.ancestors(&plan.to.id) {
+        owners.extend(above);
+    }
+    for owner in owners {
+        if budget::mode_or_on(app, &owner) != budget::Mode::Off {
+            continue;
+        }
+        let (Ok(Some(row)), Ok(used)) = (app.db.budget(&owner.id), app.db.subtree_used(&owner.id))
+        else {
+            continue;
+        };
+        if budget::percent(&row, used).is_some_and(|pct| pct >= 100) {
+            lines.push(format!(
+                "{}'s budget is used up ({}), but its budget mode is off: nothing is held",
+                owner.slug,
+                budget::usage(&row, used)
+            ));
+        }
+    }
+    lines
 }
 
 /// Plan deleting `task` with `--reparent`: the tasks under it, archived
@@ -3497,17 +3565,24 @@ mod tests {
         let read = |rel: &str| std::fs::read_to_string(dir.join(rel)).unwrap();
         std::fs::write(dir.join("mine.md"), "mine\n").unwrap();
         let project_of = || app.db.get_task("m-id").unwrap().unwrap().project;
+        let fresh = || app.db.get_task("m-id").unwrap().unwrap();
 
-        projects::switch(&app, &m, Some("web"), false).unwrap();
+        projects::switch(&app, &fresh(), Some("web"), false).unwrap();
         assert_eq!(project_of().as_deref(), Some("web"));
         assert_eq!(read("AGENTS.md"), "web rules\n");
 
         // Missing project: nothing changes.
-        assert!(projects::switch(&app, &m, Some("nope"), false).is_err());
+        assert!(projects::switch(&app, &fresh(), Some("nope"), false).is_err());
+        // The same project: nothing is removed or added.
+        assert!(projects::switch(&app, &fresh(), Some("web"), false)
+            .unwrap()
+            .is_none());
         assert_eq!(project_of().as_deref(), Some("web"));
         assert_eq!(read("AGENTS.md"), "web rules\n");
 
-        let (removed, added) = projects::switch(&app, &m, Some("ops"), false).unwrap();
+        let (removed, added) = projects::switch(&app, &fresh(), Some("ops"), false)
+            .unwrap()
+            .unwrap();
         assert!(removed.removed.contains(&"AGENTS.md".to_string()));
         assert!(added.written.contains(&"AGENTS.md".to_string()));
         assert_eq!(project_of().as_deref(), Some("ops"));
@@ -3543,13 +3618,38 @@ mod tests {
 
         // `none`: files gone, edited ones kept, the column cleared.
         std::fs::write(dir.join("AGENTS.md"), "edited\n").unwrap();
-        let (removed, _) = projects::switch(&app, &m, None, false).unwrap();
+        let (removed, _) = projects::switch(&app, &fresh(), None, false)
+            .unwrap()
+            .unwrap();
         assert_eq!(removed.removed, [".claude/skills/s/SKILL.md"]);
         assert_eq!(removed.kept.len(), 1, "{:?}", removed.kept);
         assert_eq!(project_of(), None);
         assert_eq!(read("AGENTS.md"), "edited\n");
         assert!(!dir.join(".claude/skills/s").exists());
         assert_eq!(read("mine.md"), "mine\n");
+
+        // `--force` deletes the changed old copy too, and replaces it with
+        // the new project's.
+        std::fs::remove_file(dir.join("AGENTS.md")).unwrap();
+        projects::switch(&app, &fresh(), Some("web"), false).unwrap();
+        assert_eq!(read("AGENTS.md"), "web rules\n");
+        std::fs::write(dir.join("AGENTS.md"), "edited again\n").unwrap();
+        let (removed, added) = projects::switch(&app, &fresh(), Some("ops"), true)
+            .unwrap()
+            .unwrap();
+        assert!(removed.removed.contains(&"AGENTS.md".to_string()));
+        assert!(added.written.contains(&"AGENTS.md".to_string()));
+        assert_eq!(read("AGENTS.md"), "ops rules\n");
+        // Unforced, a changed copy stays and the new project's file is not
+        // installed over it.
+        std::fs::write(dir.join("AGENTS.md"), "edited once more\n").unwrap();
+        let (removed, added) = projects::switch(&app, &fresh(), Some("web"), false)
+            .unwrap()
+            .unwrap();
+        assert!(removed.removed.iter().all(|r| r != "AGENTS.md"));
+        assert!(added.kept.iter().any(|k| k.starts_with("AGENTS.md")));
+        assert_eq!(read("AGENTS.md"), "edited once more\n");
+        assert_eq!(project_of().as_deref(), Some("web"));
     }
 
     /// A child gets `[managers] worker_default` (every capability unless
@@ -4467,26 +4567,78 @@ mod tests {
     }
 
     /// A move re-checks budgets over the moved tasks against their new
-    /// chain: one already over a limit above it is paused.
+    /// chain: a limit already used up holds them (and says how); one that is
+    /// not used up, or whose mode is off, holds nothing, and off says so; an
+    /// archived task below is moved but not checked.
     #[test]
-    fn a_move_under_an_exhausted_budget_pauses_the_moved_task() {
+    fn a_move_rechecks_budgets_against_the_new_chain() {
         let (_dir, app, _trunk) = manager_lab();
         let root = app.db.get_assistant_task().unwrap().unwrap();
         let sub = insert(&app, "sub", TaskKind::Work, "m-id");
+        let old = insert(&app, "old", TaskKind::Work, "sub-id");
+        app.db.set_task_state(&old.id, TaskState::Archived).unwrap();
         let tight = insert(&app, "tight", TaskKind::Work, &root.id);
+        let roomy = insert(&app, "roomy", TaskKind::Work, &root.id);
         app.db.set_budget_max(&tight.id, Some(60), None).unwrap();
+        app.db.set_budget_max(&roomy.id, Some(6000), None).unwrap();
         app.db.charge(&sub.id, 120, 1).unwrap();
-        let plan = plan_parent(&app, &Caller::User, &sub, tight.clone()).unwrap();
-        let lines = move_parent(&app, &Caller::User, plan).unwrap();
+        app.db.charge(&old.id, 30, 1).unwrap();
+        let mv = |to: &TaskRecord| {
+            let task = app.db.get_task(&sub.id).unwrap().unwrap();
+            let plan = plan_parent(&app, &Caller::User, &task, to.clone()).unwrap();
+            move_parent(&app, &Caller::User, plan).unwrap()
+        };
+        let state_of = |id: &str| {
+            let t = app.db.get_task(id).unwrap().unwrap();
+            (t.run_state, t.run_state_by)
+        };
+
+        // Nothing is over: nothing is said or held.
+        let lines = mv(&roomy);
+        assert!(lines.iter().all(|l| !l.contains("budget")), "{lines:?}");
+        assert_eq!(state_of("roomy-id").0, RunState::Run);
+
+        // Under `off`: the limit is used up, and nothing is held.
+        app.db.set_budget_mode(&tight.id, Some("off")).unwrap();
+        let lines = mv(&tight);
         assert!(
             lines
                 .iter()
-                .any(|l| l.contains("sub is held: a budget above it is used up")),
+                .any(|l| l.contains("tight's budget is used up") && l.contains("mode is off")),
             "{lines:?}"
         );
-        // The budget's owner is paused, and holds what is under it.
-        let held = app.db.get_task("tight-id").unwrap().unwrap();
-        assert_ne!(held.run_state, RunState::Run);
+        assert_eq!(state_of("tight-id").0, RunState::Run);
+        assert_eq!(state_of("sub-id").0, RunState::Run);
+
+        // Back under `on`: the budget's owner is held by plete, and said.
+        app.db.set_budget_mode(&tight.id, None).unwrap();
+        mv(&roomy);
+        let lines = mv(&tight);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("sub is held: a budget above it is used up (budget mode on")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|l| !l.contains("old is held")),
+            "the archived task is not checked: {lines:?}"
+        );
+        assert_eq!(
+            state_of("tight-id"),
+            (RunState::Paused, Some(Setter::Budget))
+        );
+        // The archived task moved with its manager.
+        assert_eq!(
+            app.db
+                .get_task("old-id")
+                .unwrap()
+                .unwrap()
+                .parent_id
+                .as_deref(),
+            Some("sub-id")
+        );
+        assert!(app.db.is_strict_descendant("old-id", "tight-id").unwrap());
     }
 
     /// A task moved twice within a second tells both new parents: `moved`

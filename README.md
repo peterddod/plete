@@ -592,11 +592,15 @@ A project is a template for tasks, in `~/.plete/projects/<name>`: a
 `AGENTS.md` with instructions for the agent, and `skills/`. `plete task new
 --project <name>` copies the instructions and skills into the new task — a
 snapshot — and `plete task resync` brings them up to date later, keeping any file
-the task changed. `plete task project <task> <project|none>` moves a task to another
-project (or out of its project): the old project's files are removed unless the task
-changed them (`--force` removes those too), the new project's are copied in, and
-tasks made under it later start from the new project. `plete task new --agent planner --project <name>` starts a planner from one
+the task changed.
+`plete task new --agent planner --project <name>` starts a planner from one
 like any task, and tasks made under it default to the same project.
+`plete task project <task> <project|none>` moves a task to another project, or
+out of its project (a project literally named `none` cannot be named here): the
+old project's files are removed unless the task changed them, the new project's
+are copied in (a changed file of the same path stays the task's), and `--force`
+replaces or removes the task's changed copies too. Tasks made under it later
+start from the new project. A task already in that project is left alone.
 
 ```bash
 plete projects new web --repo api --repo web   # prints ~/.plete/projects/web
@@ -1710,20 +1714,23 @@ the job. In the tasks list, `a` and `D` on a task with tasks under it are
 recursive, and `a` in the archived list brings its tree back.
 
 **`plete task parent <task> <new-parent|none>`** moves a task, with the tasks
-under it, under another parent; `none` is directly under the assistant, for
-every caller. A task with no parent (one the user started on its own) is
-top-level and is not moved. It is refused under the task itself or anything below
-it, and under an archived task or one at its `max_children`. It is checked and
-written as `delete --reparent` moves tasks: each moved task keeps only what it
-could use where it was and the new chain lets through, and what a grant dropped
-is named; the new parent is told, and handed the open question the task had
-put to its old parent. Budgets above the new parent are checked against what
-the moved tasks have used, and a limit already used up pauses as it would
-after a charge (unless `budget_mode` is `off`). A running agent keeps running
-and is handed its new brief. A GitHub sub-issue is not moved; plete says so
-when the task or either parent is linked to an issue. The user may move any task; an
-agent needs `task.grant`, and may move only a task below it, only under
-itself or a task below it.
+under it, under another parent, named exactly; `none` is directly under the
+assistant (a task literally named `none` cannot be a new parent), for the user
+and the assistant, not for an agent, whose subtree does not hold the assistant.
+A task with no parent (one the user started on its own) is top-level and is not
+moved. It is refused under the task itself or anything below it, under an
+archived task, one at its `max_children`, or past `[tasks] max_depth`. It is
+checked and written as `delete --reparent` moves tasks: each moved task keeps
+only what it could use where it was and the new chain lets through, and what a
+grant dropped is named; the new parent is told, and handed the open question
+the task had put to its old parent. Budgets over the moved active tasks are
+checked against what they have used: a limit already used up pauses as it would
+after a charge, and under budget mode `off` plete says it holds nothing; a
+budget mode the new chain changes is named. A running agent keeps running and
+is handed its new brief. A GitHub sub-issue is not moved; plete says so when
+the task or either parent is linked to an issue. The user may move any task; an
+agent needs `task.grant`, and may move only a task below it, only under itself
+or a task below it.
 
 **`delete --reparent`** deletes a task alone and moves the tasks under
 it, archived ones too, with their own tasks, to its parent; it conflicts

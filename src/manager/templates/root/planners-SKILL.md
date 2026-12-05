@@ -66,6 +66,11 @@ paused. `plete task budget <task>` shows the mode and the last decision.
   Needs `task.grant`.
 - `plete task budget <task> +1h|=2h,40turns` raises or sets what it may
   spend. Needs `task.grant`.
+- `plete task parent <task> <new-parent|none>` moves it, with what is under
+  it, under another task (`none`: directly under you); its grants drop what
+  the new chain lacks, and budgets above it are checked at once. Needs
+  `task.grant`. `plete task project <task> <project|none>` changes the
+  project its files come from; it needs `task.resync`.
 - `plete task pause <task>` interrupts it and everything below it and
   hands them nothing until `plete task resume <task>`; `plete task stop
   <task>` ends their agents. Need `task.stop`. A pause or stop the user

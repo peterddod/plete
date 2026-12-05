@@ -691,7 +691,8 @@ pub enum TaskCommands {
     Parent {
         #[arg(add = ArgValueCandidates::new(task_candidates))]
         name: String,
-        /// The new parent's name, or `none` for directly under the assistant
+        /// The new parent's exact name, or `none` for directly under the assistant (a task
+        /// named `none` cannot be named)
         parent: String,
     },
 
@@ -699,7 +700,7 @@ pub enum TaskCommands {
     Project {
         #[arg(add = ArgValueCandidates::new(task_candidates))]
         name: String,
-        /// The project's name, or `none`
+        /// The project's name, or `none` (a project named `none` cannot be named)
         project: String,
         /// Replace and delete copies the task has changed, too
         #[arg(short, long)]

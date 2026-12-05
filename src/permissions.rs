@@ -4811,6 +4811,74 @@ mod tests {
         assert_eq!(outcomes, [Outcome::Denied, Outcome::Done, Outcome::Denied]);
     }
 
+    /// `task parent` and `task project` are gated for an agent by what they
+    /// change (`task.grant`, `task.resync`) and by who is moved, and each is
+    /// logged in the agent's own `actions.log` when it ends; the user's runs
+    /// are not gated, so not logged, like the other task verbs.
+    #[test]
+    fn moving_a_task_is_gated_by_its_capability_and_logged_for_an_agent() {
+        let (_dir, mut app, w) = tree();
+        app.config.assistant.allow = vec!["task.grant".into(), "task.resync".into()];
+        let kid = add(&app, "kid", TaskKind::Work, Some(&w), &[]);
+        app.db.set_grants(&w.id, &["worktree.add"]).unwrap();
+        let run = |app: &App, caller: &Caller, args: &[&str]| {
+            let cli = crate::cli::Cli::try_parse_from(
+                std::iter::once("plete").chain(args.iter().copied()),
+            )
+            .unwrap();
+            authorize_as(app, caller, cli.command.as_ref(), false)
+        };
+        let node = Caller::Node(w.clone());
+        let parent = ["task", "parent", "kid", "w"];
+        let project = ["task", "project", "kid", "none"];
+        let e = run(&app, &node, &parent)
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(e.contains("`task.grant` is not in its grant"), "{e}");
+        let e = run(&app, &node, &project)
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(e.contains("`task.resync` is not in its grant"), "{e}");
+        // Not below it: out of reach, whatever it holds.
+        app.db
+            .set_grants(&w.id, &["task.grant", "task.resync"])
+            .unwrap();
+        let e = run(&app, &node, &["task", "parent", "sib", "w"])
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(e.contains("may run it only on the tasks below it"), "{e}");
+        assert!(run(&app, &Caller::User, &parent).unwrap().is_none());
+        for args in [&parent, &project] {
+            run(&app, &node, args)
+                .unwrap()
+                .expect("gated")
+                .finish(&Ok(()));
+        }
+        let log = std::fs::read_to_string(actions_log_for(&app, &w)).unwrap();
+        let actions: Vec<(String, String)> = log
+            .lines()
+            .map(|l| serde_json::from_str::<ActionRecord>(l).unwrap())
+            .map(|r| (r.capability, r.action))
+            .collect();
+        assert_eq!(
+            actions,
+            [
+                (
+                    "task.grant".to_string(),
+                    "moved task kid under w".to_string()
+                ),
+                (
+                    "task.resync".to_string(),
+                    "moved task kid to project none".to_string()
+                ),
+            ]
+        );
+        drop(kid);
+    }
+
     #[test]
     fn task_send_assistant_interrupt_checks_its_capability_itself() {
         assert_eq!(

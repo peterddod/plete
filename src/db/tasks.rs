@@ -409,6 +409,11 @@ pub struct MoveRows {
     pub deleting: Option<String>,
     /// How many active children `to` may have; `None`: no limit.
     pub fan_out: Option<u32>,
+    /// The deepest level a task may sit at below the assistant (`[tasks]
+    /// max_depth`); `None`: no limit.
+    pub max_depth: Option<u32>,
+    /// Without `deleting`: the parent the movers were planned under.
+    pub from: Option<String>,
     /// Each node of the movers' subtrees: its id, its stored grant as
     /// planned (sorted), and the grant it gets.
     pub grants: Vec<(String, Vec<String>, Vec<String>)>,
@@ -863,12 +868,14 @@ const MOVE_CHANGED: &str = "the tasks to move changed since plete looked; try ag
 
 /// Why `rows` cannot be written, if it cannot: invariants 1, 2, 4, 6, 8 and
 /// 10 of a move, read on `conn`. The movers are tasks under the assistant
-/// and, with `deleting`, all of that task's children; `to` is active and
-/// takes tasks, and has room for the active movers (archived ones do not
-/// count); no node's run state would change; and the subtrees, their stored
-/// grants and the setters to rewrite are as planned. A `--reparent` moves
-/// to the grandparent, so it makes no cycle, nothing deeper and no budget
-/// fuller: those are not checked.
+/// and, with `deleting`, all of that task's children, else still under the
+/// parent they were planned under; `to` is active and takes tasks, and has
+/// room for the active movers (archived ones do not count); no node's run
+/// state would change; and the subtrees, their stored grants and the setters
+/// to rewrite are as planned. Without `deleting`, `to` is no mover or below
+/// one (no cycle) and nothing ends up deeper than `max_depth`. A `--reparent`
+/// moves to the grandparent, so it makes no cycle and nothing deeper (the
+/// same checks hold, and pass); no budget fuller is checked.
 fn move_refusal_in(conn: &Connection, rows: &MoveRows) -> Result<Option<String>> {
     let Some(to) = get_task_in(conn, &rows.to)? else {
         return Ok(Some(MOVE_CHANGED.into()));
@@ -905,7 +912,37 @@ fn move_refusal_in(conn: &Connection, rows: &MoveRows) -> Result<Option<String>>
                 mover.slug
             )));
         }
+        if rows.deleting.is_none() {
+            if chain.iter().any(|t| t.id == mover.id) {
+                return Ok(Some(format!(
+                    "{} is {} or below it; a task cannot move under itself",
+                    to.slug, mover.slug
+                )));
+            }
+            if mover.parent_id != rows.from {
+                return Ok(Some(MOVE_CHANGED.into()));
+            }
+        }
         movers.push(mover);
+    }
+    if let Some(deepest) = rows.max_depth {
+        let at = chain.len() as u32;
+        for mover in &movers {
+            let height = descendants_in(conn, &mover.id)?
+                .into_iter()
+                .map(|(_, depth)| depth)
+                .max()
+                .unwrap_or(0);
+            if at + height > deepest {
+                return Ok(Some(format!(
+                    "task {} would sit {} levels below the assistant, under task {}; \
+                     `[tasks] max_depth` is {deepest}",
+                    mover.slug,
+                    at + height,
+                    to.slug
+                )));
+            }
+        }
     }
     if let Some(deleting) = &rows.deleting {
         let Some(task) = get_task_in(conn, deleting)? else {
@@ -4131,11 +4168,17 @@ mod tests {
                 grants.push((id, stored.clone(), stored));
             }
         }
+        let from = match deleting {
+            Some(_) => None,
+            None => db.get_task(movers[0]).unwrap().unwrap().parent_id,
+        };
         MoveRows {
             movers: movers.iter().map(|m| m.to_string()).collect(),
             to: to.into(),
             deleting: deleting.map(Into::into),
             fan_out: None,
+            max_depth: None,
+            from,
             grants,
             setters: Vec::new(),
         }
@@ -4210,6 +4253,44 @@ mod tests {
             (n.run_state, n.run_state_by),
             (RunState::Paused, Some(Setter::User))
         );
+    }
+
+    /// A move that was fine when planned is refused as it is written once
+    /// another move made it a cycle (A under B, then B under A), moved the
+    /// task from where it was planned, or the depth limit is passed; and
+    /// the moved task's open ask to its old parent follows it.
+    #[test]
+    fn a_stale_move_is_refused_as_a_cycle_or_a_changed_parent_or_too_deep() {
+        let (_dir, db) = open();
+        tree(&db);
+        let ask = db
+            .insert_report("w3", "n", ReportKind::Question, "deep?", 1)
+            .unwrap();
+        let into_m = move_rows(&db, &["w1"], "m", None);
+        let into_w1 = move_rows(&db, &["m"], "w1", None);
+        db.apply_move(&into_w1).unwrap();
+        let e = db.apply_move(&into_m).unwrap_err().to_string();
+        assert!(e.contains("cannot move under itself"), "{e}");
+        assert_eq!(
+            db.get_task("w1").unwrap().unwrap().parent_id.as_deref(),
+            Some("a")
+        );
+
+        // w3 is planned away from n; then it moves elsewhere, its ask with it.
+        let planned = move_rows(&db, &["w3"], "w2", None);
+        let moved = db.apply_move(&move_rows(&db, &["w3"], "a", None)).unwrap();
+        assert_eq!(moved, [ask]);
+        assert_eq!(db.get_report(ask).unwrap().unwrap().to_id, "a");
+        let e = db.apply_move(&planned).unwrap_err().to_string();
+        assert!(e.contains("changed since"), "{e}");
+
+        // Now a > w1 > m > (n, w2): n under w2 sits 4 levels down.
+        let mut deeper = move_rows(&db, &["n"], "w2", None);
+        deeper.max_depth = Some(3);
+        let e = db.check_move(&deeper).unwrap_err().to_string();
+        assert!(e.contains("`[tasks] max_depth` is 3"), "{e}");
+        deeper.max_depth = Some(4);
+        db.check_move(&deeper).unwrap();
     }
 
     /// Each invariant refuses on its own, before and as it writes, and a
