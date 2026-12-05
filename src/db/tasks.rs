@@ -925,7 +925,9 @@ fn move_refusal_in(conn: &Connection, rows: &MoveRows) -> Result<Option<String>>
         }
         movers.push(mover);
     }
-    if let Some(deepest) = rows.max_depth {
+    // A delete's move only shortens the tree: a tree deeper than a lowered
+    // limit can still be reparented.
+    if let Some(deepest) = rows.max_depth.filter(|_| rows.deleting.is_none()) {
         let at = chain.len() as u32;
         for mover in &movers {
             let height = descendants_in(conn, &mover.id)?
@@ -4284,6 +4286,18 @@ mod tests {
         let e = db.apply_move(&planned).unwrap_err().to_string();
         assert!(e.contains("changed since"), "{e}");
 
+        // The new parent filled up since the plan, as the lock sees it.
+        let mut full = move_rows(&db, &["n"], "w2", None);
+        full.fan_out = Some(1);
+        node(&db, "late", TaskKind::Work, Some("w2"));
+        let e = db.apply_move(&full).unwrap_err().to_string();
+        assert!(e.contains("may have 1 active task under it"), "{e}");
+        // Or was archived.
+        db.set_task_state("w2", TaskState::Archived).unwrap();
+        let e = db.apply_move(&full).unwrap_err().to_string();
+        assert!(e.contains("w2 is archived"), "{e}");
+        db.set_task_state("w2", TaskState::Active).unwrap();
+
         // Now a > w1 > m > (n, w2): n under w2 sits 4 levels down.
         let mut deeper = move_rows(&db, &["n"], "w2", None);
         deeper.max_depth = Some(3);
@@ -4291,6 +4305,11 @@ mod tests {
         assert!(e.contains("`[tasks] max_depth` is 3"), "{e}");
         deeper.max_depth = Some(4);
         db.check_move(&deeper).unwrap();
+        // A delete's reparent only shortens the tree, so the limit does not
+        // bind it: w1 goes, and m (3 levels down) moves up to the assistant.
+        let mut up = move_rows(&db, &["m"], "a", Some("w1"));
+        up.max_depth = Some(1);
+        db.check_move(&up).unwrap();
     }
 
     /// Each invariant refuses on its own, before and as it writes, and a

@@ -592,9 +592,9 @@ A project is a template for tasks, in `~/.plete/projects/<name>`: a
 `AGENTS.md` with instructions for the agent, and `skills/`. `plete task new
 --project <name>` copies the instructions and skills into the new task — a
 snapshot — and `plete task resync` brings them up to date later, keeping any file
-the task changed.
-`plete task new --agent planner --project <name>` starts a planner from one
+the task changed. `plete task new --agent planner --project <name>` starts a planner from one
 like any task, and tasks made under it default to the same project.
+
 `plete task project <task> <project|none>` moves a task to another project, or
 out of its project (a project literally named `none` cannot be named here): the
 old project's files are removed unless the task changed them, the new project's
@@ -1716,7 +1716,8 @@ recursive, and `a` in the archived list brings its tree back.
 **`plete task parent <task> <new-parent|none>`** moves a task, with the tasks
 under it, under another parent, named exactly; `none` is directly under the
 assistant (a task literally named `none` cannot be a new parent), for the user
-and the assistant, not for an agent, whose subtree does not hold the assistant.
+and the assistant; an agent is refused `none`, as the assistant is outside its
+subtree.
 A task with no parent (one the user started on its own) is top-level and is not
 moved. It is refused under the task itself or anything below it, under an
 archived task, one at its `max_children`, or past `[tasks] max_depth`. It is

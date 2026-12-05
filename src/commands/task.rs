@@ -2153,8 +2153,9 @@ pub fn parent(app: &App, name: &str, parent: &str) -> Result<()> {
     parent_as(app, &caller, name, parent)
 }
 
-/// [`parent`] as `caller`. A task or project literally named `none` cannot be
-/// named here: `none` is the assistant.
+/// [`parent`] as `caller`, resolving both tasks by hand rather than through
+/// `scoped_target`, so a test can inject the caller. A task literally named
+/// `none` cannot be named here: `none` is the assistant.
 fn parent_as(app: &App, caller: &Caller, name: &str, parent: &str) -> Result<()> {
     let task = permissions::resolve(
         app,
@@ -2215,10 +2216,17 @@ fn issue_notes(app: &App, nodes: &[&TaskRecord], old: Option<&TaskRecord>) -> Re
 /// leave it, unless it changed them (or `force`), and the new project's are
 /// copied in. Tasks made under it later start from the new project.
 pub fn project(app: &App, name: &str, project: &str, force: bool) -> Result<()> {
-    let task = permissions::scoped_target(
+    let caller = permissions::caller(app)?;
+    project_as(app, &caller, name, project, force)
+}
+
+/// [`project`] as `caller`, so a test can inject it.
+fn project_as(app: &App, caller: &Caller, name: &str, project: &str, force: bool) -> Result<()> {
+    let task = permissions::target_of(
         app,
+        caller,
         Verb::TaskProject,
-        Target::Key {
+        &Target::Key {
             key: name.to_string(),
             exact: false,
         },
@@ -2624,9 +2632,12 @@ mod tests {
             "{outside}"
         );
         assert!(e(parent_as(&app, &Caller::User, "m", "c")).contains("cannot move under itself"));
-        // Exact: a prefix does not name the new parent.
-        assert!(parent_as(&app, &Caller::User, "c", "").is_err());
+        // Exact: a prefix of `old` does not name it.
+        let prefix = e(parent_as(&app, &Caller::User, "c", "ol"));
+        assert!(prefix.contains("ol"), "{prefix}");
         assert_eq!(parent_of(&app, "c"), m.id);
+        // An archived parent takes nothing.
+        assert!(e(parent_as(&app, &Caller::User, "c", "old")).contains("is archived"));
 
         app.config.tasks.max_depth = Some(1);
         assert!(e(parent_as(&app, &Caller::User, "c", "x")).contains("`[tasks] max_depth` is 1"));
@@ -2635,17 +2646,69 @@ mod tests {
         assert_eq!(parent_of(&app, "c"), "x-id");
         parent_as(&app, &Caller::User, "c", "none").unwrap();
         assert_eq!(parent_of(&app, "c"), root.id);
-        // An agent moves a task under itself.
+
+        // An agent moves what is below it, under itself or another task below it.
         parent_as(&app, &Caller::User, "c", "m").unwrap();
-        parent_as(&app, &agent, "c", "m").unwrap_err();
-        let x = app.db.get_task_by_slug("x").unwrap().unwrap();
         let c = app.db.get_task_by_slug("c").unwrap().unwrap();
+        let d = TaskRecord {
+            id: "d-id".into(),
+            slug: "d".into(),
+            name: "d".into(),
+            ..c.clone()
+        };
+        app.db.insert_task(&d).unwrap();
+        parent_as(&app, &agent, "c", "d").unwrap();
+        assert_eq!(parent_of(&app, "c"), "d-id");
+        parent_as(&app, &agent, "c", "m").unwrap();
+        assert_eq!(parent_of(&app, "c"), m.id);
+        let x = app.db.get_task_by_slug("x").unwrap().unwrap();
         let notes = issue_notes(&app, &[&c, &x], Some(&m)).unwrap();
         assert_eq!(notes.len(), 2, "{notes:?}");
         assert!(
             notes[0].contains("task c is linked to an issue"),
             "{notes:?}"
         );
+    }
+
+    /// `plete task project` through the command layer: `none` clears it, a
+    /// second `none` is left alone, a missing project changes nothing, and an
+    /// agent reaches only the tasks below it.
+    #[test]
+    fn task_project_takes_none_and_keeps_an_agent_below_itself() {
+        let (_dir, app, m) = up_lab();
+        let dir = app.home.join("projects/web");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("AGENTS.md"), "rules\n").unwrap();
+        for slug in ["c", "x"] {
+            let task = app.db.get_task_by_slug(slug).unwrap().unwrap();
+            std::fs::create_dir_all(tasks::task_dir(&app, &task)).unwrap();
+        }
+        let project_of = |slug: &str| app.db.get_task_by_slug(slug).unwrap().unwrap().project;
+        let agent = Caller::Node(m);
+        let e = |r: Result<()>| r.unwrap_err().to_string();
+
+        let outside = e(project_as(&app, &agent, "x", "web", false));
+        assert!(
+            outside.contains("among task m and the tasks below it"),
+            "{outside}"
+        );
+        assert_eq!(project_of("x"), None);
+        assert!(e(project_as(&app, &Caller::User, "c", "nope", false)).contains("no project"));
+        assert_eq!(project_of("c"), None);
+
+        project_as(&app, &agent, "c", "web", false).unwrap();
+        assert_eq!(project_of("c").as_deref(), Some("web"));
+        let c = app.db.get_task_by_slug("c").unwrap().unwrap();
+        assert!(tasks::task_dir(&app, &c).join("AGENTS.md").is_file());
+        // Already there: nothing is removed or copied again.
+        std::fs::write(tasks::task_dir(&app, &c).join("AGENTS.md"), "mine\n").unwrap();
+        project_as(&app, &agent, "c", "web", false).unwrap();
+        let held = std::fs::read_to_string(tasks::task_dir(&app, &c).join("AGENTS.md")).unwrap();
+        assert_eq!(held, "mine\n");
+        // `none`: the changed file stays, the column clears, then it is a no-op.
+        project_as(&app, &Caller::User, "c", "none", false).unwrap();
+        assert_eq!(project_of("c"), None);
+        project_as(&app, &Caller::User, "c", "none", false).unwrap();
     }
 
     /// Task `t` (under the assistant) holding acme/widget#12, `closed` or

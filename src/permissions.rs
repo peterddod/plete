@@ -4819,7 +4819,7 @@ mod tests {
     fn moving_a_task_is_gated_by_its_capability_and_logged_for_an_agent() {
         let (_dir, mut app, w) = tree();
         app.config.assistant.allow = vec!["task.grant".into(), "task.resync".into()];
-        let kid = add(&app, "kid", TaskKind::Work, Some(&w), &[]);
+        add(&app, "kid", TaskKind::Work, Some(&w), &[]);
         app.db.set_grants(&w.id, &["worktree.add"]).unwrap();
         let run = |app: &App, caller: &Caller, args: &[&str]| {
             let cli = crate::cli::Cli::try_parse_from(
@@ -4876,7 +4876,6 @@ mod tests {
                 ),
             ]
         );
-        drop(kid);
     }
 
     #[test]

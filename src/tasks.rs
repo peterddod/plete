@@ -2873,6 +2873,14 @@ pub fn move_parent(app: &App, caller: &Caller, plan: MovePlan) -> Result<Vec<Str
     Ok(lines)
 }
 
+/// What a budget mode means for a task held by a limit used up.
+fn hold_words(mode: budget::Mode) -> &'static str {
+    match mode {
+        budget::Mode::Auto => "a classifier may raise it",
+        _ => "it stays held until the limit is raised and it is resumed",
+    }
+}
+
 /// What a moved subtree's budgets do under its new chain ([`move_parent`]).
 fn recheck_budgets(app: &App, plan: &MovePlan, before: &[(String, budget::Mode)]) -> Vec<String> {
     let mut lines = Vec::new();
@@ -2906,10 +2914,7 @@ fn recheck_budgets(app: &App, plan: &MovePlan, before: &[(String, budget::Mode)]
                     "{} is held: a budget above it is used up (budget mode {}: {})",
                     node.slug,
                     now.as_str(),
-                    match now {
-                        budget::Mode::Auto => "a classifier may raise it",
-                        _ => "it stays held until the limit is raised and it is resumed",
-                    }
+                    hold_words(now)
                 ));
             }
             Ok(_) => {}
@@ -4628,6 +4633,8 @@ mod tests {
             state_of("tight-id"),
             (RunState::Paused, Some(Setter::Budget))
         );
+        // The held node is held through its manager.
+        assert!(manager::run::hold(&app, &sub).unwrap().is_some());
         // The archived task moved with its manager.
         assert_eq!(
             app.db
@@ -4639,6 +4646,27 @@ mod tests {
             Some("sub-id")
         );
         assert!(app.db.is_strict_descendant("old-id", "tight-id").unwrap());
+    }
+
+    /// A budget mode set above the new chain is named when it changes the
+    /// moved task's, and each mode says what a hold means.
+    #[test]
+    fn a_move_names_a_budget_mode_the_new_chain_changes() {
+        let (_dir, app, _trunk) = manager_lab();
+        let root = app.db.get_assistant_task().unwrap().unwrap();
+        let sub = insert(&app, "sub", TaskKind::Work, "m-id");
+        let quiet = insert(&app, "quiet", TaskKind::Work, &root.id);
+        app.db.set_budget_mode(&quiet.id, Some("off")).unwrap();
+        let plan = plan_parent(&app, &Caller::User, &sub, quiet).unwrap();
+        let lines = move_parent(&app, &Caller::User, plan).unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "sub's budget mode is off now, not on (set by task quiet)"),
+            "{lines:?}"
+        );
+        assert!(hold_words(budget::Mode::On).contains("until the limit is raised"));
+        assert!(hold_words(budget::Mode::Auto).contains("classifier"));
     }
 
     /// A task moved twice within a second tells both new parents: `moved`
