@@ -1709,6 +1709,22 @@ part-way leaves what is done done, and running the command again finishes
 the job. In the tasks list, `a` and `D` on a task with tasks under it are
 recursive, and `a` in the archived list brings its tree back.
 
+**`plete task parent <task> <new-parent|none>`** moves a task, with the tasks
+under it, under another parent; `none` is directly under the assistant, for
+every caller. A task with no parent (one the user started on its own) is
+top-level and is not moved. It is refused under the task itself or anything below
+it, and under an archived task or one at its `max_children`. It is checked and
+written as `delete --reparent` moves tasks: each moved task keeps only what it
+could use where it was and the new chain lets through, and what a grant dropped
+is named; the new parent is told, and handed the open question the task had
+put to its old parent. Budgets above the new parent are checked against what
+the moved tasks have used, and a limit already used up pauses as it would
+after a charge (unless `budget_mode` is `off`). A running agent keeps running
+and is handed its new brief. A GitHub sub-issue is not moved; plete says so
+when the task or either parent is linked to an issue. The user may move any task; an
+agent needs `task.grant`, and may move only a task below it, only under
+itself or a task below it.
+
 **`delete --reparent`** deletes a task alone and moves the tasks under
 it, archived ones too, with their own tasks, to its parent; it conflicts
 with `--recursive`, and a task with nothing under it is refused (a plain

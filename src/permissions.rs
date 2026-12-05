@@ -149,10 +149,11 @@ pub const CAPABILITIES: &[Capability] = &[
     ),
     cap(
         "task.grant",
-        "change what tasks under it may do and spend",
+        "change what tasks under it may do and spend, or move them under another parent",
         &[
             "plete task grant",
             "plete task budget",
+            "plete task parent",
             "plete manager grant",
             "plete manager budget",
         ],
@@ -967,6 +968,9 @@ fn task_gate(command: &TaskCommands) -> Gate {
             "task.resync",
             format!("copied project files into task {name} again"),
         ),
+        TaskCommands::Parent { name, parent } => {
+            needs("task.grant", format!("moved task {name} under {parent}"))
+        }
         TaskCommands::Project { name, project, .. } => needs(
             "task.resync",
             format!("moved task {name} to project {project}"),
@@ -1845,6 +1849,7 @@ pub enum Verb {
     TaskDelete,
     TaskResync,
     TaskProject,
+    TaskParent,
     TaskWake,
     TaskNew,
     ManagerNew,
@@ -1889,6 +1894,7 @@ impl Verb {
             Verb::TaskDelete => "task delete",
             Verb::TaskResync => "task resync",
             Verb::TaskProject => "task project",
+            Verb::TaskParent => "task parent",
             Verb::TaskWake => "task wake",
             Verb::TaskNew => "task new",
             Verb::ManagerNew => "manager new",
@@ -1921,7 +1927,8 @@ impl Verb {
             | Verb::TaskUnarchive
             | Verb::TaskDelete
             | Verb::TaskResync
-            | Verb::TaskProject => Reach::Below,
+            | Verb::TaskProject
+            | Verb::TaskParent => Reach::Below,
             Verb::TaskNew | Verb::ManagerNew => Reach::Parent,
             Verb::ManagerShow
             | Verb::ManagerGrant
@@ -2072,6 +2079,7 @@ fn node_scope(command: Option<&Commands>) -> Option<Scope> {
             ),
             TaskCommands::Resync { name, .. } => verb(Verb::TaskResync, key(name)),
             TaskCommands::Project { name, .. } => verb(Verb::TaskProject, key(name)),
+            TaskCommands::Parent { name, .. } => verb(Verb::TaskParent, key(name)),
             TaskCommands::Wake { name, .. } => verb(Verb::TaskWake, key(name)),
             TaskCommands::Tree { .. } => Some(Scope::Listed),
             TaskCommands::Subtree(command) => tree_scope(command),
@@ -3064,6 +3072,7 @@ mod tests {
             ),
             (Verb::TaskResync, line(&["task", "resync", "{}"])),
             (Verb::TaskProject, line(&["task", "project", "{}", "none"])),
+            (Verb::TaskParent, line(&["task", "parent", "{}", "none"])),
             (Verb::TaskWake, line(&["task", "wake", "{}", "15m"])),
             (Verb::TaskNew, line(&["task", "new", "x", "--parent", "{}"])),
             (
@@ -3288,6 +3297,7 @@ mod tests {
                 | Verb::TaskDelete
                 | Verb::TaskResync
                 | Verb::TaskProject
+                | Verb::TaskParent
                 | Verb::ManagerShow
                 | Verb::ManagerGrant
                 | Verb::ManagerBudget
@@ -3506,6 +3516,7 @@ mod tests {
             &["task", "open", "sib"],
             &["task", "resync", "sib"],
             &["task", "project", "sib", "none"],
+            &["task", "parent", "sib", "none"],
             &["task", "wake", "sib", "15m"],
             &["task", "last", "sib"],
             &["task", "path", "top"],
@@ -3638,6 +3649,7 @@ mod tests {
             (&["task", "last", "x"], true),
             (&["task", "resync", "x"], true),
             (&["task", "project", "x", "none"], true),
+            (&["task", "parent", "x", "none"], true),
             (&["task", "wake", "x"], true),
             (&["task", "wake", "x", "15m"], true),
             (&["agents"], true),
@@ -3799,6 +3811,7 @@ mod tests {
                 match c.name {
                     "task.send" if *command == "plete task send" => args.extend(["x", "hi"]),
                     "task.grant" if command.ends_with(" grant") => args.extend(["x", "task.send"]),
+                    "task.grant" if command.ends_with(" parent") => args.extend(["x", "none"]),
                     "task.grant" => args.extend(["x", "+1h"]),
                     "task.resync" if command.ends_with(" project") => args.extend(["x", "none"]),
                     "worktree.add" | "worktree.rm" | "repo.clone" => args.push("x"),

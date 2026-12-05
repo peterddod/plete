@@ -2143,6 +2143,56 @@ pub fn resync(app: &App, name: &str, force: bool) -> Result<()> {
     Ok(())
 }
 
+/// Move the task, with the tasks under it, under another parent; `none` is
+/// the assistant. An agent moves only what is below it, and only under
+/// itself or a task below it. Open questions the task asked its old parent
+/// go to the new one, and grants are cut to what the new chain allows
+/// ([`tasks::plan_parent`]).
+pub fn parent(app: &App, name: &str, parent: &str) -> Result<()> {
+    let (caller, task) = permissions::resolve_target(
+        app,
+        &Target::Key {
+            key: name.to_string(),
+            exact: false,
+        },
+    )?;
+    permissions::in_scope(app, &caller, Verb::TaskParent, &task)?;
+    let to = match parent {
+        "none" => app
+            .db
+            .get_task_by_slug(assistant::SLUG)?
+            .context("there is no assistant to move the task under")?,
+        _ => permissions::resolve(
+            app,
+            &caller,
+            &Target::Key {
+                key: parent.to_string(),
+                exact: false,
+            },
+        )?,
+    };
+    let plan = tasks::plan_parent(app, &caller, &task, to)?;
+    // A sub-issue on GitHub stays where it is.
+    let old = match &task.parent_id {
+        Some(id) => app.db.get_task(id)?,
+        None => None,
+    };
+    for node in [Some(&task), old.as_ref(), Some(&plan.to)]
+        .into_iter()
+        .flatten()
+    {
+        if app.db.task_issue(&node.id)?.is_some() {
+            eprintln!(
+                "plete: task {} is linked to an issue; its GitHub sub-issues are not moved",
+                node.slug
+            );
+        }
+    }
+    let lines = tasks::move_parent(app, &caller, plan)?;
+    warn_all(&lines);
+    Ok(())
+}
+
 /// Move the task to another project, or to none: the old project's files
 /// leave it, unless it changed them (or `force`), and the new project's are
 /// copied in. Tasks made under it later start from the new project.

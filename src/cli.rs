@@ -685,6 +685,16 @@ pub enum TaskCommands {
         force: bool,
     },
 
+    /// Move the task, with the tasks under it, under another parent; `none` is the assistant
+    ///
+    /// A task started by the user with no parent stays top-level: it is not moved.
+    Parent {
+        #[arg(add = ArgValueCandidates::new(task_candidates))]
+        name: String,
+        /// The new parent's name, or `none` for directly under the assistant
+        parent: String,
+    },
+
     /// Move the task to another project, or `none` to take it out of its project
     Project {
         #[arg(add = ArgValueCandidates::new(task_candidates))]

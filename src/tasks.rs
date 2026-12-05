@@ -2796,6 +2796,82 @@ pub fn plan_move(
     })
 }
 
+/// Plan moving `task`, with everything below it, under `to` (`plete task
+/// parent`): [`plan_move`], after the refusals a move of one task adds. The
+/// assistant, the setup agent and a top-level task are never moved, and `to`
+/// may not be `task` or anything below it.
+pub fn plan_parent(
+    app: &App,
+    caller: &Caller,
+    task: &TaskRecord,
+    to: TaskRecord,
+) -> Result<MovePlan> {
+    match task.kind {
+        TaskKind::Assistant => bail!("the assistant is the root; it is never moved"),
+        TaskKind::Setup => bail!("the setup agent is never moved"),
+        TaskKind::Work => {}
+    }
+    let Some(parent_id) = &task.parent_id else {
+        bail!(
+            "task {} has no parent: it is top-level, and only a task under the assistant is moved",
+            task.slug
+        );
+    };
+    // An agent moves what is below it only under itself or what is below it
+    // (the mover's reach is checked by the verb).
+    if let Caller::Node(node) = caller {
+        if to.id != node.id && !app.db.is_strict_descendant(&to.id, &node.id)? {
+            bail!(
+                "task {} may move a task only under itself or the tasks below it, and {} is neither",
+                node.slug,
+                to.slug
+            );
+        }
+    }
+    if to.id == task.id || app.db.is_strict_descendant(&to.id, &task.id)? {
+        bail!(
+            "{} is {} or below it; a task cannot move under itself",
+            to.slug,
+            task.slug
+        );
+    }
+    if &to.id == parent_id {
+        bail!("task {} is under {} already", task.slug, to.slug);
+    }
+    plan_move(app, caller, vec![task.clone()], to, None)
+}
+
+/// Write the move `plan` ([`plan_parent`]) and tell those it concerns
+/// ([`after_move`]); the mover's open ask to its old parent is now its new
+/// parent's. Then every budget over the moved tasks is checked against the
+/// new chain, leaves first: a task already over a limit above it is paused
+/// now, unless its budget mode is off. Returns what to say.
+pub fn move_parent(app: &App, caller: &Caller, plan: MovePlan) -> Result<Vec<String>> {
+    let asks = app.db.apply_move(&plan.rows)?;
+    let mut lines = after_move(app, caller, &plan, &asks);
+    for mover in &plan.movers {
+        let Some(mover) = app.db.get_task(&mover.id)? else {
+            continue;
+        };
+        for node in subtree_leaves_first(app, &mover)? {
+            match manager::budget::enforce(app, &node) {
+                Ok(manager::budget::Threshold::Hit100) => {
+                    manager::budget::report_blocked(app, &node);
+                    let (mode, _) = manager::budget::effective_mode(app, &node)?;
+                    lines.push(format!(
+                        "{} is held: a budget above it is used up (budget mode {})",
+                        node.slug,
+                        mode.as_str()
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) => lines.push(format!("could not check {}'s budget: {e:#}", node.slug)),
+            }
+        }
+    }
+    Ok(lines)
+}
+
 /// Plan deleting `task` with `--reparent`: the tasks under it, archived
 /// ones too, move to its parent ([`plan_move`]). Refused for the
 /// assistant, and for a task with nothing under it, which a plain delete
@@ -4274,6 +4350,143 @@ mod tests {
             plan.rows.setters,
             [(n.id.clone(), Setter::Node(m.id.clone()), Setter::User)]
         );
+    }
+
+    /// `plete task parent`: a task is never moved under itself or what is
+    /// below it, nor the assistant, a top-level task, or to where it is.
+    #[test]
+    fn a_task_is_not_moved_under_itself_or_where_it_is() {
+        let (_dir, app, _trunk) = manager_lab();
+        let root = app.db.get_assistant_task().unwrap().unwrap();
+        let m = app.db.get_task("m-id").unwrap().unwrap();
+        let sub = insert(&app, "sub", TaskKind::Work, "m-id");
+        let kid = insert(&app, "kid", TaskKind::Work, "sub-id");
+        let refused = |task: &TaskRecord, to: &TaskRecord| {
+            plan_parent(&app, &Caller::User, task, to.clone())
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(refused(&m, &m).contains("cannot move under itself"));
+        assert!(refused(&m, &kid).contains("cannot move under itself"));
+        assert!(refused(&sub, &m).contains("is under m already"));
+        assert!(refused(&root, &m).contains("never moved"));
+        let top = TaskRecord {
+            parent_id: None,
+            ..insert(&app, "top", TaskKind::Work, "m-id")
+        };
+        app.db.delete_task("top-id").unwrap();
+        app.db.insert_task(&top).unwrap();
+        assert!(refused(&top, &m).contains("top-level"));
+        // The same for a legal move: nothing was written by the refusals.
+        assert_eq!(
+            app.db.get_task("m-id").unwrap().unwrap().parent_id,
+            Some(root.id)
+        );
+    }
+
+    /// A move under `none` (the assistant) and under another manager: grants
+    /// are cut to the new chain and said so, the mover's open ask goes to
+    /// its new parent, and the tree reads the new parent at once.
+    #[test]
+    fn a_task_moves_with_its_grants_cut_and_its_open_ask_following() {
+        let (_dir, mut app, _trunk) = manager_lab();
+        app.config.assistant.allow = ["task.create", "pr.merge", "worktree.add"]
+            .map(String::from)
+            .to_vec();
+        let root = app.db.get_assistant_task().unwrap().unwrap();
+        let m = app.db.get_task("m-id").unwrap().unwrap();
+        app.db
+            .set_grants(&m.id, &["task.create", "worktree.add"])
+            .unwrap();
+        let sub = insert(&app, "sub", TaskKind::Work, "m-id");
+        app.db
+            .set_grants(&sub.id, &["task.create", "worktree.add"])
+            .unwrap();
+        let ask = app
+            .db
+            .insert_report(
+                &sub.id,
+                &m.id,
+                crate::db::tasks::ReportKind::Question,
+                "which?",
+                1,
+            )
+            .unwrap();
+
+        // Under the assistant: it holds all of them itself.
+        let plan = plan_parent(&app, &Caller::User, &sub, root.clone()).unwrap();
+        assert!(plan.lost.is_empty());
+        // Under a sibling that lacks it: dropped, and said.
+        let other = insert(&app, "other", TaskKind::Work, &root.id);
+        app.db.set_grants(&other.id, &["worktree.add"]).unwrap();
+        let plan = plan_parent(&app, &Caller::User, &sub, other.clone()).unwrap();
+        assert_eq!(
+            plan.lost,
+            [("sub".to_string(), vec!["task.create".to_string()])]
+        );
+        let lines = move_parent(&app, &Caller::User, plan).unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("sub's grant drops task.create")),
+            "{lines:?}"
+        );
+        let moved = app.db.get_task(&sub.id).unwrap().unwrap();
+        assert_eq!(moved.parent_id.as_deref(), Some("other-id"));
+        assert_eq!(app.db.grants(&sub.id).unwrap(), ["worktree.add"]);
+        assert_eq!(app.db.get_report(ask).unwrap().unwrap().to_id, "other-id");
+        assert_eq!(app.db.open_asks(Some("other-id")).unwrap().len(), 1);
+        assert!(app.db.open_asks(Some(&m.id)).unwrap().is_empty());
+
+        // `none`: back under the assistant.
+        let plan = plan_parent(&app, &Caller::User, &moved, root.clone()).unwrap();
+        move_parent(&app, &Caller::User, plan).unwrap();
+        let moved = app.db.get_task(&sub.id).unwrap().unwrap();
+        assert_eq!(moved.parent_id, Some(root.id));
+    }
+
+    /// An agent moves only under itself or what is below it.
+    #[test]
+    fn an_agent_moves_a_task_only_under_itself_or_below_it() {
+        let (_dir, app, _trunk) = manager_lab();
+        let root = app.db.get_assistant_task().unwrap().unwrap();
+        let m = app.db.get_task("m-id").unwrap().unwrap();
+        let sub = insert(&app, "sub", TaskKind::Work, "m-id");
+        let inner = insert(&app, "inner", TaskKind::Work, "m-id");
+        let outside = insert(&app, "outside", TaskKind::Work, &root.id);
+        let caller = Caller::Node(m.clone());
+        let e = plan_parent(&app, &caller, &sub, outside)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("only under itself or the tasks below it"), "{e}");
+        let e = plan_parent(&app, &caller, &sub, root)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("only under itself or the tasks below it"), "{e}");
+        plan_parent(&app, &caller, &sub, inner).unwrap();
+    }
+
+    /// A move re-checks budgets over the moved tasks against their new
+    /// chain: one already over a limit above it is paused.
+    #[test]
+    fn a_move_under_an_exhausted_budget_pauses_the_moved_task() {
+        let (_dir, app, _trunk) = manager_lab();
+        let root = app.db.get_assistant_task().unwrap().unwrap();
+        let sub = insert(&app, "sub", TaskKind::Work, "m-id");
+        let tight = insert(&app, "tight", TaskKind::Work, &root.id);
+        app.db.set_budget_max(&tight.id, Some(60), None).unwrap();
+        app.db.charge(&sub.id, 120, 1).unwrap();
+        let plan = plan_parent(&app, &Caller::User, &sub, tight.clone()).unwrap();
+        let lines = move_parent(&app, &Caller::User, plan).unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("sub is held: a budget above it is used up")),
+            "{lines:?}"
+        );
+        // The budget's owner is paused, and holds what is under it.
+        let held = app.db.get_task("tight-id").unwrap().unwrap();
+        assert_ne!(held.run_state, RunState::Run);
     }
 
     /// A task moved twice within a second tells both new parents: `moved`

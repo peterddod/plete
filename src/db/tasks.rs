@@ -2615,14 +2615,41 @@ impl Database {
     /// Write the move `rows`, all or nothing, once it is checked again under
     /// the write lock: the movers' parent, each node's grant, the setters
     /// rewritten, and with `deleting`, its reports moved to `to`, what it
-    /// used kept, and its row gone. Returns the ids of the reports moved.
+    /// used kept, and its row gone. Returns the ids of the reports moved; without
+    /// `deleting`, those are the movers' open asks to their old parent.
     pub fn apply_move(&self, rows: &MoveRows) -> Result<Vec<i64>> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(why) = move_refusal_in(&tx, rows)? {
             bail!(why);
         }
+        // A mover that is not being reparented by a delete keeps the asks it
+        // put to its old parent: they go with it to the new one.
+        let mut moved = Vec::new();
         for id in &rows.movers {
+            if rows.deleting.is_none() {
+                let old: Option<String> = tx.query_row(
+                    "SELECT parent_id FROM tasks WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )?;
+                if let Some(old) = old {
+                    let asks: Vec<i64> = tx
+                        .prepare(&format!(
+                            "SELECT r.id FROM task_reports r WHERE r.task_id = ?1
+                             AND r.to_id = ?2 AND r.needs_user = 0 AND {OPEN_ASK} ORDER BY r.id"
+                        ))?
+                        .query_map(params![id, old], |row| row.get(0))?
+                        .collect::<rusqlite::Result<_>>()?;
+                    for ask in &asks {
+                        tx.execute(
+                            "UPDATE task_reports SET to_id = ?2 WHERE id = ?1",
+                            params![ask, rows.to],
+                        )?;
+                    }
+                    moved.extend(asks);
+                }
+            }
             tx.execute(
                 "UPDATE tasks SET parent_id = ?2 WHERE id = ?1",
                 params![id, rows.to],
@@ -2639,7 +2666,6 @@ impl Database {
                 params![id, setter.as_str()],
             )?;
         }
-        let mut moved = Vec::new();
         if let Some(deleting) = &rows.deleting {
             // Before its row goes, or the cascade takes its children's
             // history with it.
