@@ -514,6 +514,14 @@ fn run(command: Option<Commands>, wake: Option<waiter::WakeEnv>) -> Result<()> {
                     commands::task::last(&app, &name, count.into(), json)?
                 }
                 TaskCommands::Resync { name, force } => commands::task::resync(&app, &name, force)?,
+                TaskCommands::Parent { name, parent } => {
+                    commands::task::parent(&app, &name, &parent)?
+                }
+                TaskCommands::Project {
+                    name,
+                    project,
+                    force,
+                } => commands::task::project(&app, &name, &project, force)?,
                 TaskCommands::Tree { json } => commands::manager::ls(&app, json)?,
                 TaskCommands::Subtree(command) => commands::manager::run_tree(&app, command)?,
             }

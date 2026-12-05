@@ -2783,6 +2783,11 @@ pub fn plan_move(
         to: to.id.clone(),
         deleting: deleting.as_ref().map(|d| d.id.clone()),
         fan_out: fan_out_of(app, &to)?,
+        max_depth: app.config.manager_policy()?.max_depth,
+        from: match deleting {
+            Some(_) => None,
+            None => movers.first().and_then(|m| m.parent_id.clone()),
+        },
         grants,
         setters,
     };
@@ -2794,6 +2799,150 @@ pub fn plan_move(
         lost,
         rows,
     })
+}
+
+/// Plan moving `task`, with everything below it, under `to` (`plete task
+/// parent`): [`plan_move`], after the refusals a move of one task adds. The
+/// assistant, the setup agent and a top-level task are never moved, and `to`
+/// may not be `task` or anything below it.
+pub fn plan_parent(
+    app: &App,
+    caller: &Caller,
+    task: &TaskRecord,
+    to: TaskRecord,
+) -> Result<MovePlan> {
+    match task.kind {
+        TaskKind::Assistant => bail!("the assistant is the root; it is never moved"),
+        TaskKind::Setup => bail!("the setup agent is never moved"),
+        TaskKind::Work => {}
+    }
+    let Some(parent_id) = &task.parent_id else {
+        bail!(
+            "task {} has no parent: it is top-level, and only a task under the assistant is moved",
+            task.slug
+        );
+    };
+    // An agent moves what is below it only under itself or what is below it
+    // (the mover's reach is checked by the verb).
+    if let Caller::Node(node) = caller {
+        if to.id != node.id && !app.db.is_strict_descendant(&to.id, &node.id)? {
+            bail!(
+                "task {} may move a task only under itself or the tasks below it, and {} is neither",
+                node.slug,
+                to.slug
+            );
+        }
+    }
+    // As a new task under it is: a task under a task needs a harness that
+    // tells it how its tasks go.
+    if to.kind == TaskKind::Work {
+        manager_harness(AgentSpec::from_config(&app.config)?.harness)?;
+    }
+    if to.id == task.id || app.db.is_strict_descendant(&to.id, &task.id)? {
+        bail!(
+            "{} is {} or below it; a task cannot move under itself",
+            to.slug,
+            task.slug
+        );
+    }
+    if &to.id == parent_id {
+        bail!("task {} is under {} already", task.slug, to.slug);
+    }
+    plan_move(app, caller, vec![task.clone()], to, None)
+}
+
+/// Write the move `plan` ([`plan_parent`]) and tell those it concerns
+/// ([`after_move`]); the mover's open ask to its old parent is now its new
+/// parent's. Then every budget over the moved active tasks is checked
+/// against the new chain, leaves first: a task held by a limit already used
+/// up is paused now, as after a charge, unless its budget mode is `off`,
+/// which is said too, as is a budget mode the new chain changed. Returns
+/// what to say.
+pub fn move_parent(app: &App, caller: &Caller, plan: MovePlan) -> Result<Vec<String>> {
+    let mut subtree = Vec::new();
+    for mover in &plan.movers {
+        subtree.extend(subtree_leaves_first(app, mover)?);
+    }
+    let before: Vec<(String, budget::Mode)> = subtree
+        .iter()
+        .map(|node| (node.id.clone(), budget::mode_or_on(app, node)))
+        .collect();
+    let asks = app.db.apply_move(&plan.rows)?;
+    let mut lines = after_move(app, caller, &plan, &asks);
+    lines.extend(recheck_budgets(app, &plan, &before));
+    Ok(lines)
+}
+
+/// What a budget mode means for a task held by a limit used up.
+fn hold_words(mode: budget::Mode) -> &'static str {
+    match mode {
+        budget::Mode::Auto => "a classifier may raise it",
+        _ => "it stays held until the limit is raised and it is resumed",
+    }
+}
+
+/// What a moved subtree's budgets do under its new chain ([`move_parent`]).
+fn recheck_budgets(app: &App, plan: &MovePlan, before: &[(String, budget::Mode)]) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut owners = Vec::new();
+    for (id, was) in before {
+        let node = match app.db.get_task(id) {
+            Ok(Some(node)) => node,
+            _ => continue,
+        };
+        let now = budget::mode_or_on(app, &node);
+        if now != *was {
+            let by = match budget::effective_mode(app, &node) {
+                Ok((_, budget::Source::Task(slug))) => format!("set by task {slug}"),
+                _ => "from `[budget] mode`".to_string(),
+            };
+            lines.push(format!(
+                "{}'s budget mode is {} now, not {} ({by})",
+                node.slug,
+                now.as_str(),
+                was.as_str()
+            ));
+        }
+        if node.state != TaskState::Active {
+            continue;
+        }
+        owners.push(node.clone());
+        match budget::enforce(app, &node) {
+            Ok(budget::Threshold::Hit100) => {
+                budget::report_blocked(app, &node);
+                lines.push(format!(
+                    "{} is held: a budget above it is used up (budget mode {}: {})",
+                    node.slug,
+                    now.as_str(),
+                    hold_words(now)
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => lines.push(format!("could not check {}'s budget: {e:#}", node.slug)),
+        }
+    }
+    // Limits used up under `off` hold nothing; say so.
+    owners.push(plan.to.clone());
+    if let Ok(above) = app.db.ancestors(&plan.to.id) {
+        owners.extend(above);
+    }
+    for owner in owners {
+        if budget::mode_or_on(app, &owner) != budget::Mode::Off {
+            continue;
+        }
+        let (Ok(Some(row)), Ok(used)) = (app.db.budget(&owner.id), app.db.subtree_used(&owner.id))
+        else {
+            continue;
+        };
+        if budget::percent(&row, used).is_some_and(|pct| pct >= 100) {
+            lines.push(format!(
+                "{}'s budget is used up ({}), but its budget mode is off: nothing is held",
+                owner.slug,
+                budget::usage(&row, used)
+            ));
+        }
+    }
+    lines
 }
 
 /// Plan deleting `task` with `--reparent`: the tasks under it, archived
@@ -3395,6 +3544,117 @@ mod tests {
         // But asked for by name, it is an error and nothing is made.
         assert!(make("c4", Some("web"), true, &[]).is_err());
         assert!(app.db.get_task_by_slug("c4").unwrap().is_none());
+    }
+
+    /// Moving a task to another project swaps the files the old one gave
+    /// for the new one's, leaving the task's own; `none` only removes. A
+    /// task made under it afterwards starts from the project it is in now.
+    #[test]
+    fn moving_a_task_between_projects_swaps_files_and_new_children_follow() {
+        let (_dir, app, _trunk) = manager_lab();
+        let project = |name: &str, rules: &str| {
+            let dir = app.home.join("projects").join(name);
+            std::fs::create_dir_all(dir.join("skills/s")).unwrap();
+            std::fs::write(dir.join("AGENTS.md"), rules).unwrap();
+            std::fs::write(dir.join("skills/s/SKILL.md"), name).unwrap();
+            std::fs::write(
+                dir.join("project.toml"),
+                "repos = [\"example.com/o/api\"]\n",
+            )
+            .unwrap();
+        };
+        project("web", "web rules\n");
+        project("ops", "ops rules\n");
+        let m = app.db.get_task("m-id").unwrap().unwrap();
+        let dir = task_dir(&app, &m);
+        let read = |rel: &str| std::fs::read_to_string(dir.join(rel)).unwrap();
+        std::fs::write(dir.join("mine.md"), "mine\n").unwrap();
+        let project_of = || app.db.get_task("m-id").unwrap().unwrap().project;
+        let fresh = || app.db.get_task("m-id").unwrap().unwrap();
+
+        projects::switch(&app, &fresh(), Some("web"), false).unwrap();
+        assert_eq!(project_of().as_deref(), Some("web"));
+        assert_eq!(read("AGENTS.md"), "web rules\n");
+
+        // Missing project: nothing changes.
+        assert!(projects::switch(&app, &fresh(), Some("nope"), false).is_err());
+        // The same project: nothing is removed or added.
+        assert!(projects::switch(&app, &fresh(), Some("web"), false)
+            .unwrap()
+            .is_none());
+        assert_eq!(project_of().as_deref(), Some("web"));
+        assert_eq!(read("AGENTS.md"), "web rules\n");
+
+        let (removed, added) = projects::switch(&app, &fresh(), Some("ops"), false)
+            .unwrap()
+            .unwrap();
+        assert!(removed.removed.contains(&"AGENTS.md".to_string()));
+        assert!(added.written.contains(&"AGENTS.md".to_string()));
+        assert_eq!(project_of().as_deref(), Some("ops"));
+        assert_eq!(read("AGENTS.md"), "ops rules\n");
+        assert_eq!(read(".claude/skills/s/SKILL.md"), "ops");
+        assert_eq!(read("mine.md"), "mine\n");
+
+        // A new child follows the column as it is now.
+        let d = Delegation {
+            parent: Some("m".into()),
+            ..Default::default()
+        };
+        let plan = plan_child(&app, &Caller::User, TaskKind::Work, "kid", &d, None).unwrap();
+        let kid = create(
+            &app,
+            &NewTask {
+                name: "kid",
+                project: None,
+                repos: &[],
+                branch: None,
+                child: Some((&Caller::User, &plan)),
+                inherit_project: true,
+            },
+        )
+        .unwrap()
+        .task;
+        assert_eq!(kid.project.as_deref(), Some("ops"));
+        assert_eq!(app.db.list_task_worktrees(&kid.id).unwrap().len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(task_dir(&app, &kid).join("AGENTS.md")).unwrap(),
+            "ops rules\n"
+        );
+
+        // `none`: files gone, edited ones kept, the column cleared.
+        std::fs::write(dir.join("AGENTS.md"), "edited\n").unwrap();
+        let (removed, _) = projects::switch(&app, &fresh(), None, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(removed.removed, [".claude/skills/s/SKILL.md"]);
+        assert_eq!(removed.kept.len(), 1, "{:?}", removed.kept);
+        assert_eq!(project_of(), None);
+        assert_eq!(read("AGENTS.md"), "edited\n");
+        assert!(!dir.join(".claude/skills/s").exists());
+        assert_eq!(read("mine.md"), "mine\n");
+
+        // `--force` deletes the changed old copy too, and replaces it with
+        // the new project's.
+        std::fs::remove_file(dir.join("AGENTS.md")).unwrap();
+        projects::switch(&app, &fresh(), Some("web"), false).unwrap();
+        assert_eq!(read("AGENTS.md"), "web rules\n");
+        std::fs::write(dir.join("AGENTS.md"), "edited again\n").unwrap();
+        let (removed, added) = projects::switch(&app, &fresh(), Some("ops"), true)
+            .unwrap()
+            .unwrap();
+        assert!(removed.removed.contains(&"AGENTS.md".to_string()));
+        assert!(added.written.contains(&"AGENTS.md".to_string()));
+        assert_eq!(read("AGENTS.md"), "ops rules\n");
+        // Unforced, a changed copy stays and the new project's file is not
+        // installed over it.
+        std::fs::write(dir.join("AGENTS.md"), "edited once more\n").unwrap();
+        let (removed, added) = projects::switch(&app, &fresh(), Some("web"), false)
+            .unwrap()
+            .unwrap();
+        assert!(removed.removed.iter().all(|r| r != "AGENTS.md"));
+        assert!(added.kept.iter().any(|k| k.starts_with("AGENTS.md")));
+        assert_eq!(read("AGENTS.md"), "edited once more\n");
+        assert_eq!(project_of().as_deref(), Some("web"));
     }
 
     /// A child gets `[managers] worker_default` (every capability unless
@@ -4195,6 +4455,218 @@ mod tests {
             plan.rows.setters,
             [(n.id.clone(), Setter::Node(m.id.clone()), Setter::User)]
         );
+    }
+
+    /// `plete task parent`: a task is never moved under itself or what is
+    /// below it, nor the assistant, a top-level task, or to where it is.
+    #[test]
+    fn a_task_is_not_moved_under_itself_or_where_it_is() {
+        let (_dir, app, _trunk) = manager_lab();
+        let root = app.db.get_assistant_task().unwrap().unwrap();
+        let m = app.db.get_task("m-id").unwrap().unwrap();
+        let sub = insert(&app, "sub", TaskKind::Work, "m-id");
+        let kid = insert(&app, "kid", TaskKind::Work, "sub-id");
+        let refused = |task: &TaskRecord, to: &TaskRecord| {
+            plan_parent(&app, &Caller::User, task, to.clone())
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(refused(&m, &m).contains("cannot move under itself"));
+        assert!(refused(&m, &kid).contains("cannot move under itself"));
+        assert!(refused(&sub, &m).contains("is under m already"));
+        assert!(refused(&root, &m).contains("never moved"));
+        let top = TaskRecord {
+            parent_id: None,
+            ..insert(&app, "top", TaskKind::Work, "m-id")
+        };
+        app.db.delete_task("top-id").unwrap();
+        app.db.insert_task(&top).unwrap();
+        assert!(refused(&top, &m).contains("top-level"));
+        // The same for a legal move: nothing was written by the refusals.
+        assert_eq!(
+            app.db.get_task("m-id").unwrap().unwrap().parent_id,
+            Some(root.id)
+        );
+    }
+
+    /// A move under `none` (the assistant) and under another manager: grants
+    /// are cut to the new chain and said so, the mover's open ask goes to
+    /// its new parent, and the tree reads the new parent at once.
+    #[test]
+    fn a_task_moves_with_its_grants_cut_and_its_open_ask_following() {
+        let (_dir, mut app, _trunk) = manager_lab();
+        app.config.assistant.allow = ["task.create", "pr.merge", "worktree.add"]
+            .map(String::from)
+            .to_vec();
+        let root = app.db.get_assistant_task().unwrap().unwrap();
+        let m = app.db.get_task("m-id").unwrap().unwrap();
+        app.db
+            .set_grants(&m.id, &["task.create", "worktree.add"])
+            .unwrap();
+        let sub = insert(&app, "sub", TaskKind::Work, "m-id");
+        app.db
+            .set_grants(&sub.id, &["task.create", "worktree.add"])
+            .unwrap();
+        let ask = app
+            .db
+            .insert_report(
+                &sub.id,
+                &m.id,
+                crate::db::tasks::ReportKind::Question,
+                "which?",
+                1,
+            )
+            .unwrap();
+
+        // Under the assistant: it holds all of them itself.
+        let plan = plan_parent(&app, &Caller::User, &sub, root.clone()).unwrap();
+        assert!(plan.lost.is_empty());
+        // Under a sibling that lacks it: dropped, and said.
+        let other = insert(&app, "other", TaskKind::Work, &root.id);
+        app.db.set_grants(&other.id, &["worktree.add"]).unwrap();
+        let plan = plan_parent(&app, &Caller::User, &sub, other.clone()).unwrap();
+        assert_eq!(
+            plan.lost,
+            [("sub".to_string(), vec!["task.create".to_string()])]
+        );
+        let lines = move_parent(&app, &Caller::User, plan).unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("sub's grant drops task.create")),
+            "{lines:?}"
+        );
+        let moved = app.db.get_task(&sub.id).unwrap().unwrap();
+        assert_eq!(moved.parent_id.as_deref(), Some("other-id"));
+        assert_eq!(app.db.grants(&sub.id).unwrap(), ["worktree.add"]);
+        assert_eq!(app.db.get_report(ask).unwrap().unwrap().to_id, "other-id");
+        assert_eq!(app.db.open_asks(Some("other-id")).unwrap().len(), 1);
+        assert!(app.db.open_asks(Some(&m.id)).unwrap().is_empty());
+
+        // `none`: back under the assistant.
+        let plan = plan_parent(&app, &Caller::User, &moved, root.clone()).unwrap();
+        move_parent(&app, &Caller::User, plan).unwrap();
+        let moved = app.db.get_task(&sub.id).unwrap().unwrap();
+        assert_eq!(moved.parent_id, Some(root.id));
+    }
+
+    /// An agent moves only under itself or what is below it.
+    #[test]
+    fn an_agent_moves_a_task_only_under_itself_or_below_it() {
+        let (_dir, app, _trunk) = manager_lab();
+        let root = app.db.get_assistant_task().unwrap().unwrap();
+        let m = app.db.get_task("m-id").unwrap().unwrap();
+        let sub = insert(&app, "sub", TaskKind::Work, "m-id");
+        let inner = insert(&app, "inner", TaskKind::Work, "m-id");
+        let outside = insert(&app, "outside", TaskKind::Work, &root.id);
+        let caller = Caller::Node(m.clone());
+        let e = plan_parent(&app, &caller, &sub, outside)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("only under itself or the tasks below it"), "{e}");
+        let e = plan_parent(&app, &caller, &sub, root)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("only under itself or the tasks below it"), "{e}");
+        plan_parent(&app, &caller, &sub, inner).unwrap();
+    }
+
+    /// A move re-checks budgets over the moved tasks against their new
+    /// chain: a limit already used up holds them (and says how); one that is
+    /// not used up, or whose mode is off, holds nothing, and off says so; an
+    /// archived task below is moved but not checked.
+    #[test]
+    fn a_move_rechecks_budgets_against_the_new_chain() {
+        let (_dir, app, _trunk) = manager_lab();
+        let root = app.db.get_assistant_task().unwrap().unwrap();
+        let sub = insert(&app, "sub", TaskKind::Work, "m-id");
+        let old = insert(&app, "old", TaskKind::Work, "sub-id");
+        app.db.set_task_state(&old.id, TaskState::Archived).unwrap();
+        let tight = insert(&app, "tight", TaskKind::Work, &root.id);
+        let roomy = insert(&app, "roomy", TaskKind::Work, &root.id);
+        app.db.set_budget_max(&tight.id, Some(60), None).unwrap();
+        app.db.set_budget_max(&roomy.id, Some(6000), None).unwrap();
+        app.db.charge(&sub.id, 120, 1).unwrap();
+        app.db.charge(&old.id, 30, 1).unwrap();
+        let mv = |to: &TaskRecord| {
+            let task = app.db.get_task(&sub.id).unwrap().unwrap();
+            let plan = plan_parent(&app, &Caller::User, &task, to.clone()).unwrap();
+            move_parent(&app, &Caller::User, plan).unwrap()
+        };
+        let state_of = |id: &str| {
+            let t = app.db.get_task(id).unwrap().unwrap();
+            (t.run_state, t.run_state_by)
+        };
+
+        // Nothing is over: nothing is said or held.
+        let lines = mv(&roomy);
+        assert!(lines.iter().all(|l| !l.contains("budget")), "{lines:?}");
+        assert_eq!(state_of("roomy-id").0, RunState::Run);
+
+        // Under `off`: the limit is used up, and nothing is held.
+        app.db.set_budget_mode(&tight.id, Some("off")).unwrap();
+        let lines = mv(&tight);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("tight's budget is used up") && l.contains("mode is off")),
+            "{lines:?}"
+        );
+        assert_eq!(state_of("tight-id").0, RunState::Run);
+        assert_eq!(state_of("sub-id").0, RunState::Run);
+
+        // Back under `on`: the budget's owner is held by plete, and said.
+        app.db.set_budget_mode(&tight.id, None).unwrap();
+        mv(&roomy);
+        let lines = mv(&tight);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("sub is held: a budget above it is used up (budget mode on")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|l| !l.contains("old is held")),
+            "the archived task is not checked: {lines:?}"
+        );
+        assert_eq!(
+            state_of("tight-id"),
+            (RunState::Paused, Some(Setter::Budget))
+        );
+        // The held node is held through its manager.
+        assert!(manager::run::hold(&app, &sub).unwrap().is_some());
+        // The archived task moved with its manager.
+        assert_eq!(
+            app.db
+                .get_task("old-id")
+                .unwrap()
+                .unwrap()
+                .parent_id
+                .as_deref(),
+            Some("sub-id")
+        );
+        assert!(app.db.is_strict_descendant("old-id", "tight-id").unwrap());
+    }
+
+    /// A budget mode set above the new chain is named when it changes the
+    /// moved task's, and each mode says what a hold means.
+    #[test]
+    fn a_move_names_a_budget_mode_the_new_chain_changes() {
+        let (_dir, app, _trunk) = manager_lab();
+        let root = app.db.get_assistant_task().unwrap().unwrap();
+        let sub = insert(&app, "sub", TaskKind::Work, "m-id");
+        let quiet = insert(&app, "quiet", TaskKind::Work, &root.id);
+        app.db.set_budget_mode(&quiet.id, Some("off")).unwrap();
+        let plan = plan_parent(&app, &Caller::User, &sub, quiet).unwrap();
+        let lines = move_parent(&app, &Caller::User, plan).unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "sub's budget mode is off now, not on (set by task quiet)"),
+            "{lines:?}"
+        );
+        assert!(hold_words(budget::Mode::On).contains("until the limit is raised"));
+        assert!(hold_words(budget::Mode::Auto).contains("classifier"));
     }
 
     /// A task moved twice within a second tells both new parents: `moved`

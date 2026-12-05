@@ -453,10 +453,26 @@ pub fn copy_files(project: &Project, task_dir: &Path, force: bool) -> Result<Fil
         )),
     }
     let wanted = project_files(&project.dir, &mut sync.skipped)?;
+    sync_files(&wanted, task_dir, force, sync)
+}
+
+/// Delete what the task's project gave it, as [`copy_files`] does for files
+/// a project no longer has: files the task changed are kept unless `force`.
+pub fn remove_files(task_dir: &Path, force: bool) -> Result<FileSync> {
+    sync_files(&BTreeMap::new(), task_dir, force, FileSync::default())
+}
+
+/// Make the task hold `wanted` and nothing else of what a project gave it.
+fn sync_files(
+    wanted: &BTreeMap<String, PathBuf>,
+    task_dir: &Path,
+    force: bool,
+    mut sync: FileSync,
+) -> Result<FileSync> {
     let before = read_manifest(task_dir);
     let mut after: BTreeMap<String, u64> = BTreeMap::new();
 
-    for (rel, source) in &wanted {
+    for (rel, source) in wanted {
         let content =
             std::fs::read(source).with_context(|| format!("read {}", source.display()))?;
         let target = task_dir.join(rel);
@@ -547,6 +563,37 @@ pub fn resync(app: &App, task: &TaskRecord, force: bool) -> Result<FileSync> {
     let sync = copy_files(&project, &dir, force)?;
     tasks::install_skill(&dir, &crate::config::templates_dir(&app.home))?;
     Ok(sync)
+}
+
+/// Move a task to another project, or to none: the old project's files go
+/// (see [`remove_files`]), then the new one's are copied in, then the
+/// project is recorded, so a copy that fails leaves the old project and a
+/// second run repairs it. The new project is read first, so a missing one
+/// changes nothing. A file the task changed stays the task's, unless
+/// `force`, where the old project's file of that path is deleted and the new
+/// project's, if any, takes its place. Returns what was removed and what was
+/// copied, or `None` when the task is in `to` already.
+pub fn switch(
+    app: &App,
+    task: &TaskRecord,
+    to: Option<&str>,
+    force: bool,
+) -> Result<Option<(FileSync, FileSync)>> {
+    if task.project.as_deref() == to {
+        return Ok(None);
+    }
+    let project = to.map(|name| load(app, name)).transpose()?;
+    let dir = tasks::task_dir(app, task);
+    if !dir.is_dir() {
+        bail!("the task directory {} is missing", dir.display());
+    }
+    let removed = remove_files(&dir, force)?;
+    let added = match &project {
+        Some(project) => copy_files(project, &dir, force)?,
+        None => FileSync::default(),
+    };
+    app.db.set_task_project(&task.id, to)?;
+    Ok(Some((removed, added)))
 }
 
 /// The files a task gets from a project, keyed by where they go in the task.

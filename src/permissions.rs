@@ -86,8 +86,8 @@ pub const CAPABILITIES: &[Capability] = &[
     cap("task.delete", "delete tasks", &["plete task delete"]),
     cap(
         "task.resync",
-        "copy project files into tasks again",
-        &["plete task resync"],
+        "copy project files into tasks again, or move tasks to another project",
+        &["plete task resync", "plete task project"],
     ),
     cap(
         "worktree.add",
@@ -149,10 +149,11 @@ pub const CAPABILITIES: &[Capability] = &[
     ),
     cap(
         "task.grant",
-        "change what tasks under it may do and spend",
+        "change what tasks under it may do and spend, or move them under another parent",
         &[
             "plete task grant",
             "plete task budget",
+            "plete task parent",
             "plete manager grant",
             "plete manager budget",
         ],
@@ -966,6 +967,13 @@ fn task_gate(command: &TaskCommands) -> Gate {
         TaskCommands::Resync { name, .. } => needs(
             "task.resync",
             format!("copied project files into task {name} again"),
+        ),
+        TaskCommands::Parent { name, parent } => {
+            needs("task.grant", format!("moved task {name} under {parent}"))
+        }
+        TaskCommands::Project { name, project, .. } => needs(
+            "task.resync",
+            format!("moved task {name} to project {project}"),
         ),
         // Each checks who asks and shows only what it may see.
         TaskCommands::Tree { .. } => Gate::Free,
@@ -1840,6 +1848,8 @@ pub enum Verb {
     TaskUnarchive,
     TaskDelete,
     TaskResync,
+    TaskProject,
+    TaskParent,
     TaskWake,
     TaskNew,
     ManagerNew,
@@ -1883,6 +1893,8 @@ impl Verb {
             Verb::TaskUnarchive => "task unarchive",
             Verb::TaskDelete => "task delete",
             Verb::TaskResync => "task resync",
+            Verb::TaskProject => "task project",
+            Verb::TaskParent => "task parent",
             Verb::TaskWake => "task wake",
             Verb::TaskNew => "task new",
             Verb::ManagerNew => "manager new",
@@ -1914,7 +1926,9 @@ impl Verb {
             | Verb::TaskArchive
             | Verb::TaskUnarchive
             | Verb::TaskDelete
-            | Verb::TaskResync => Reach::Below,
+            | Verb::TaskResync
+            | Verb::TaskProject
+            | Verb::TaskParent => Reach::Below,
             Verb::TaskNew | Verb::ManagerNew => Reach::Parent,
             Verb::ManagerShow
             | Verb::ManagerGrant
@@ -2064,6 +2078,8 @@ fn node_scope(command: Option<&Commands>) -> Option<Scope> {
                 },
             ),
             TaskCommands::Resync { name, .. } => verb(Verb::TaskResync, key(name)),
+            TaskCommands::Project { name, .. } => verb(Verb::TaskProject, key(name)),
+            TaskCommands::Parent { name, .. } => verb(Verb::TaskParent, key(name)),
             TaskCommands::Wake { name, .. } => verb(Verb::TaskWake, key(name)),
             TaskCommands::Tree { .. } => Some(Scope::Listed),
             TaskCommands::Subtree(command) => tree_scope(command),
@@ -3055,6 +3071,8 @@ mod tests {
                 line(&["task", "delete", "{}", "--reparent"]),
             ),
             (Verb::TaskResync, line(&["task", "resync", "{}"])),
+            (Verb::TaskProject, line(&["task", "project", "{}", "none"])),
+            (Verb::TaskParent, line(&["task", "parent", "{}", "none"])),
             (Verb::TaskWake, line(&["task", "wake", "{}", "15m"])),
             (Verb::TaskNew, line(&["task", "new", "x", "--parent", "{}"])),
             (
@@ -3278,6 +3296,8 @@ mod tests {
                 | Verb::TaskUnarchive
                 | Verb::TaskDelete
                 | Verb::TaskResync
+                | Verb::TaskProject
+                | Verb::TaskParent
                 | Verb::ManagerShow
                 | Verb::ManagerGrant
                 | Verb::ManagerBudget
@@ -3495,6 +3515,8 @@ mod tests {
             &["task", "delete", "sib"],
             &["task", "open", "sib"],
             &["task", "resync", "sib"],
+            &["task", "project", "sib", "none"],
+            &["task", "parent", "sib", "none"],
             &["task", "wake", "sib", "15m"],
             &["task", "last", "sib"],
             &["task", "path", "top"],
@@ -3626,6 +3648,8 @@ mod tests {
             (&["task", "prs"], true),
             (&["task", "last", "x"], true),
             (&["task", "resync", "x"], true),
+            (&["task", "project", "x", "none"], true),
+            (&["task", "parent", "x", "none"], true),
             (&["task", "wake", "x"], true),
             (&["task", "wake", "x", "15m"], true),
             (&["agents"], true),
@@ -3787,7 +3811,9 @@ mod tests {
                 match c.name {
                     "task.send" if *command == "plete task send" => args.extend(["x", "hi"]),
                     "task.grant" if command.ends_with(" grant") => args.extend(["x", "task.send"]),
+                    "task.grant" if command.ends_with(" parent") => args.extend(["x", "none"]),
                     "task.grant" => args.extend(["x", "+1h"]),
+                    "task.resync" if command.ends_with(" project") => args.extend(["x", "none"]),
                     "worktree.add" | "worktree.rm" | "repo.clone" => args.push("x"),
                     "review.start" | "pr.merge" => args.push("1"),
                     "project.read" | "repo.sync" | "repo.import" | "shell.install"
@@ -4783,6 +4809,73 @@ mod tests {
             .map(|r| r.outcome)
             .collect();
         assert_eq!(outcomes, [Outcome::Denied, Outcome::Done, Outcome::Denied]);
+    }
+
+    /// `task parent` and `task project` are gated for an agent by what they
+    /// change (`task.grant`, `task.resync`) and by who is moved, and each is
+    /// logged in the agent's own `actions.log` when it ends; the user's runs
+    /// are not gated, so not logged, like the other task verbs.
+    #[test]
+    fn moving_a_task_is_gated_by_its_capability_and_logged_for_an_agent() {
+        let (_dir, mut app, w) = tree();
+        app.config.assistant.allow = vec!["task.grant".into(), "task.resync".into()];
+        add(&app, "kid", TaskKind::Work, Some(&w), &[]);
+        app.db.set_grants(&w.id, &["worktree.add"]).unwrap();
+        let run = |app: &App, caller: &Caller, args: &[&str]| {
+            let cli = crate::cli::Cli::try_parse_from(
+                std::iter::once("plete").chain(args.iter().copied()),
+            )
+            .unwrap();
+            authorize_as(app, caller, cli.command.as_ref(), false)
+        };
+        let node = Caller::Node(w.clone());
+        let parent = ["task", "parent", "kid", "w"];
+        let project = ["task", "project", "kid", "none"];
+        let e = run(&app, &node, &parent)
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(e.contains("`task.grant` is not in its grant"), "{e}");
+        let e = run(&app, &node, &project)
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(e.contains("`task.resync` is not in its grant"), "{e}");
+        // Not below it: out of reach, whatever it holds.
+        app.db
+            .set_grants(&w.id, &["task.grant", "task.resync"])
+            .unwrap();
+        let e = run(&app, &node, &["task", "parent", "sib", "w"])
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(e.contains("may run it only on the tasks below it"), "{e}");
+        assert!(run(&app, &Caller::User, &parent).unwrap().is_none());
+        for args in [&parent, &project] {
+            run(&app, &node, args)
+                .unwrap()
+                .expect("gated")
+                .finish(&Ok(()));
+        }
+        let log = std::fs::read_to_string(actions_log_for(&app, &w)).unwrap();
+        let actions: Vec<(String, String)> = log
+            .lines()
+            .map(|l| serde_json::from_str::<ActionRecord>(l).unwrap())
+            .map(|r| (r.capability, r.action))
+            .collect();
+        assert_eq!(
+            actions,
+            [
+                (
+                    "task.grant".to_string(),
+                    "moved task kid under w".to_string()
+                ),
+                (
+                    "task.resync".to_string(),
+                    "moved task kid to project none".to_string()
+                ),
+            ]
+        );
     }
 
     #[test]

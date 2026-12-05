@@ -685,6 +685,28 @@ pub enum TaskCommands {
         force: bool,
     },
 
+    /// Move the task, with the tasks under it, under another parent; `none` is the assistant
+    ///
+    /// A task started by the user with no parent stays top-level: it is not moved.
+    Parent {
+        #[arg(add = ArgValueCandidates::new(task_candidates))]
+        name: String,
+        /// The new parent's exact name, or `none` for directly under the assistant (a task
+        /// named `none` cannot be named)
+        parent: String,
+    },
+
+    /// Move the task to another project, or `none` to take it out of its project
+    Project {
+        #[arg(add = ArgValueCandidates::new(task_candidates))]
+        name: String,
+        /// The project's name, or `none` (a project named `none` cannot be named)
+        project: String,
+        /// Replace and delete copies the task has changed, too
+        #[arg(short, long)]
+        force: bool,
+    },
+
     /// The tree under the assistant
     Tree {
         /// Print JSON

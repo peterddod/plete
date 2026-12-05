@@ -36,6 +36,10 @@ print a path print only that on stdout; plete says everything else on stderr.
 - `plete task grant <task> <caps>` replaces what a task below you may do
   (`--none` for nothing); `plete task budget <task> +1h|=2h,40turns` raises
   or sets what it may spend. Both stay within what you have.
+- `plete task parent <task> <new-parent>` moves a task below you, with what
+  is under it, under you or another task below you; its grants drop what
+  the new chain lacks. Needs `task.grant`. `plete task project <task>
+  <project|none>` changes the project its files come from (`task.resync`).
 - `plete task pause|resume|stop <task>` holds a task and everything below
   it, lets it run again, or ends its agents.
 
